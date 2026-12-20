@@ -1,0 +1,1334 @@
+#!/usr/bin/env node
+/*
+ * Drexton Forge — Account Door (domain-host build)
+ * ------------------------------------------------
+ * The account system for drextonforgewritingandinventionllc.com, rebuilt to
+ * run on a small hosted service under the company's own subdomain
+ * (account.drextonforgewritingandinventionllc.com). Squarespace cannot run
+ * server-side code or a database (Squarespace Help Center: "Squarespace
+ * doesn't support server-side code, including PHP, Ruby, Ruby on Rails, and
+ * SQL"), so the door lives here and the domain points at it by DNS.
+ *
+ * Zero dependencies: Node's built-in http, fs and crypto only.
+ * Data: one JSON file (DATA_FILE env, default ./data.json), written
+ * atomically (tmp + rename) on every mutation.
+ *
+ * Run:  PORT=8080 SETUP_TOKEN=<one-time> node server.js
+ *
+ * Functions (mirroring the Muse artifact Account Door, plus tonight's
+ * rulings): accounts & sign-in, click-to-sign rights agreement
+ * (rights-v1-2026-12-17), work-in-progress acknowledgment, gift codes
+ * (FORGE-XXXX-…, single-use, idempotent, revocable; pending recipients),
+ * entitlements (BOOK, PLAYER LIFETIME, GAME MASTER), a sign-in ledger
+ * (who, when, how long, where, how often) for the administrators, and
+ * Scarlet's own administrator sign-in with her own key.
+ */
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const wa = require('./webauthn');
+
+const PORT = process.env.PORT || 8080;
+const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
+const SETUP_TOKEN = process.env.SETUP_TOKEN || '';
+const TERMS_VERSION = 'rights-v1-2026-12-17';
+const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
+
+/* Passkeys (WebAuthn). The relying party is the door's own subdomain;
+ * Joe's key is his phone fingerprint, and a passkey registered on the
+ * Administrator account IS the Administrator's back door — the fingerprint
+ * signs him in as Administrator. User verification (fingerprint/face) is
+ * required in both ceremonies, never merely preferred. */
+const WEBAUTHN_RP_ID = process.env.WEBAUTHN_RP_ID || 'account.drextonforgewritingandinventionllc.com';
+const WEBAUTHN_ORIGIN = process.env.WEBAUTHN_ORIGIN || 'https://account.drextonforgewritingandinventionllc.com';
+const WEBAUTHN_RP_NAME = process.env.WEBAUTHN_RP_NAME || 'Drexton Forge';
+const WEBAUTHN_CHALLENGE_TTL_MS = Number(process.env.WEBAUTHN_CHALLENGE_TTL_MS || 300000);
+
+/* ------------------------------------------------------------------ */
+/* Data layer                                                          */
+/* ------------------------------------------------------------------ */
+
+function emptyData() {
+  return {
+    accounts: [],        // {id,name,email,passHash,role,authType,createdAt,rightsAcceptedAt,termsVersion}
+    acknowledgments: [], // {id,accountId,signatureName,signedAt,termsVersion}
+    giftCodes: [],       // {id,code,personName,grant,status,createdAt,createdBy,redeemedBy,redeemedAt,revokedAt,pendingId,kind} — kind 'forge' (admin-minted) or 'name' (Joe's coupon law: the code is the person's own full name)
+    entitlements: [],    // {id,accountId,grant,sourceCodeId,grantedAt}
+    sessions: [],        // {id,tokenHash,accountId,createdAt,lastSeenAt,ip,ua,where}
+    passkeys: [],        // {id,accountId,credentialId,publicKeyJwk,signCount,label,createdAt,lastUsedAt}
+    webauthnChallenges: [], // {id,challenge,purpose,accountId,createdAt,expiresAt} — single-use, fail closed
+    ledger: [],          // {id,accountId,name,role,event,at,ip,ua,where,sessionId,durationSec}
+    pendingRecipients: [], // {id,name,suggestedGrant,createdAt,fulfilledCodeId,couponName} — couponName, when set, is the full name that itself redeems as this gift (Joe's coupon law)
+    settings: {
+      bookReaderUrl: '',
+      gameUrl: '',
+    },
+  };
+}
+
+let DB = emptyData();
+function loadData() {
+  try {
+    const raw = fs.readFileSync(DATA_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    DB = Object.assign(emptyData(), parsed);
+    DB.settings = Object.assign(emptyData().settings, parsed.settings || {});
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+    DB = emptyData();
+    saveData();
+  }
+}
+function saveData() {
+  const tmp = DATA_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(DB, null, 2));
+  fs.renameSync(tmp, DATA_FILE);
+}
+const uid = () => crypto.randomBytes(12).toString('hex');
+const nowIso = () => new Date().toISOString();
+
+/* ------------------------------------------------------------------ */
+/* Passwords / tokens                                                  */
+/* ------------------------------------------------------------------ */
+
+function hashSecret(secret) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(String(secret), salt, 64).toString('hex');
+  return `scrypt$${salt}$${hash}`;
+}
+function verifySecret(secret, stored) {
+  try {
+    const [, salt, hash] = String(stored).split('$');
+    const calc = crypto.scryptSync(String(secret), salt, 64);
+    const want = Buffer.from(hash, 'hex');
+    return calc.length === want.length && crypto.timingSafeEqual(calc, want);
+  } catch { return false; }
+}
+const tokenHash = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
+function timingEq(a, b) {
+  const ba = Buffer.from(String(a)), bb = Buffer.from(String(b));
+  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
+
+/* ------------------------------------------------------------------ */
+/* Gift codes                                                          */
+/* ------------------------------------------------------------------ */
+
+// Unambiguous alphabet: no 0/O, no 1/I.
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function newGiftCode() {
+  for (;;) {
+    const groups = [];
+    for (let g = 0; g < 4; g++) {
+      let s = '';
+      const bytes = crypto.randomBytes(4);
+      for (let i = 0; i < 4; i++) s += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+      groups.push(s);
+    }
+    const code = 'FORGE-' + groups.join('-');
+    if (!DB.giftCodes.some((c) => c.code === code)) return code;
+  }
+}
+const GRANTS = ['BOOK', 'PLAYER_LIFETIME', 'GAME_MASTER'];
+// Joe's coupon law (2026-12-10, reaffirmed 2026-12-20): a gift code can
+// carry the Book or a Player Lifetime — never Game Master (the Dungeon
+// Master tier), and never the Administrator suite. Those doors open by
+// purchase and by Joe's hand alone, never by a coupon.
+const GIFTABLE_GRANTS = ['BOOK', 'PLAYER_LIFETIME'];
+// A gift-code lookup is forgiving about the typing — case and stray
+// spaces never decide whether a gift is real — because under Joe's
+// coupon law the coupon for Geneva and Brett IS their own full name,
+// typed the way a name is typed.
+function normGiftCode(s) {
+  return String(s == null ? '' : s).trim().replace(/\s+/g, ' ').toUpperCase();
+}
+const GRANT_LABEL = {
+  BOOK: 'the Book — Volume One (text + audiobook)',
+  PLAYER_LIFETIME: 'Player Lifetime — the game, the book, and the whole website at Player level, forever',
+  GAME_MASTER: 'Game Master — build your own game',
+};
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+function accountById(id) { return DB.accounts.find((a) => a.id === id) || null; }
+function isAdmin(acct) { return acct && (acct.role === 'administrator' || acct.role === 'administrator-scarlet'); }
+function entitlementsOf(accountId) { return DB.entitlements.filter((e) => e.accountId === accountId); }
+function hasGrant(acct, grant) {
+  if (!acct) return false;
+  const mine = entitlementsOf(acct.id).map((e) => e.grant);
+  if (mine.includes(grant)) return true;
+  // Tonight's rulings: Player includes the book; Game Master stands above Player.
+  if (grant === 'BOOK') return mine.includes('PLAYER_LIFETIME') || mine.includes('GAME_MASTER');
+  if (grant === 'PLAYER_LIFETIME') return mine.includes('GAME_MASTER');
+  return false;
+}
+function ackOf(accountId) { return DB.acknowledgments.find((a) => a.accountId === accountId) || null; }
+
+function ledgerPush(acct, event, req, sessionId, durationSec) {
+  DB.ledger.push({
+    id: uid(),
+    accountId: acct ? acct.id : null,
+    name: acct ? acct.name : null,
+    role: acct ? acct.role : null,
+    event,
+    at: nowIso(),
+    ip: req.socket.remoteAddress || '',
+    ua: (req.headers['user-agent'] || '').slice(0, 200),
+    where: 'Account Door — account.drextonforgewritingandinventionllc.com',
+    sessionId: sessionId || null,
+    durationSec: (typeof durationSec === 'number') ? durationSec : null,
+  });
+}
+
+function sessionFromReq(req) {
+  const token = req.headers['x-session'] || '';
+  if (!token) return null;
+  const th = tokenHash(token);
+  const s = DB.sessions.find((x) => x.tokenHash === th);
+  if (!s) return null;
+  if (Date.now() - new Date(s.createdAt).getTime() > SESSION_TTL_MS) {
+    DB.sessions = DB.sessions.filter((x) => x.id !== s.id);
+    saveData();
+    return null;
+  }
+  s.lastSeenAt = nowIso();
+  return s;
+}
+function requireSession(req) {
+  const s = sessionFromReq(req);
+  if (!s) return null;
+  const acct = accountById(s.accountId);
+  return acct ? { session: s, acct } : null;
+}
+function openSession(acct, req) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const s = {
+    id: uid(), tokenHash: tokenHash(token), accountId: acct.id,
+    createdAt: nowIso(), lastSeenAt: nowIso(),
+    ip: req.socket.remoteAddress || '',
+    ua: (req.headers['user-agent'] || '').slice(0, 200),
+    where: 'Account Door — account.drextonforgewritingandinventionllc.com',
+  };
+  DB.sessions.push(s);
+  ledgerPush(acct, 'signin', req, s.id, null);
+  saveData();
+  return token;
+}
+
+/* Attempt throttling (in-memory). Sign-in is keyed per identifier+ip;
+ * account creation reuses the same shape per connection (ADV-03). */
+const attempts = new Map();
+function throttled(key, limit) {
+  const rec = attempts.get(key);
+  if (!rec) return false;
+  if (Date.now() - rec.first > 10 * 60 * 1000) { attempts.delete(key); return false; }
+  return rec.count >= (limit || 8);
+}
+function noteAttempt(key) {
+  const rec = attempts.get(key) || { count: 0, first: Date.now() };
+  rec.count += 1;
+  attempts.set(key, rec);
+}
+
+/* ------------------------------------------------------------------ */
+/* Passkeys (WebAuthn)                                                 */
+/* ------------------------------------------------------------------ */
+
+const RP_ID_HASH = crypto.createHash('sha256').update(WEBAUTHN_RP_ID).digest();
+function passkeysOf(accountId) { return DB.passkeys.filter((p) => p.accountId === accountId); }
+function publicPasskey(p) {
+  return { id: p.id, label: p.label, createdAt: p.createdAt, lastUsedAt: p.lastUsedAt };
+}
+const MAX_LIVE_CHALLENGES_PER_ACCOUNT = 5;
+const MAX_LIVE_CHALLENGES_PER_IP = 20;
+const MAX_LIVE_CHALLENGES_TOTAL = 200;
+function newChallenge(purpose, accountId, req) {
+  // Drop expired ceremonies while we are here; the store stays small.
+  const nowMs = Date.now();
+  DB.webauthnChallenges = DB.webauthnChallenges.filter((c) => new Date(c.expiresAt).getTime() > nowMs);
+  // ADV-03: cap the ceremonies left standing open — per account, per
+  // connection, and in total — so a flood of passkey starts cannot
+  // swell the data file either. Returns null when a cap is reached.
+  const ip = req ? (req.socket.remoteAddress || '') : '';
+  if (DB.webauthnChallenges.length >= MAX_LIVE_CHALLENGES_TOTAL) return null;
+  if (accountId && DB.webauthnChallenges.filter((c) => c.accountId === accountId).length >= MAX_LIVE_CHALLENGES_PER_ACCOUNT) return null;
+  if (ip && DB.webauthnChallenges.filter((c) => c.ip === ip).length >= MAX_LIVE_CHALLENGES_PER_IP) return null;
+  const rec = {
+    id: uid(),
+    challenge: wa.b64urlEncode(crypto.randomBytes(32)),
+    purpose,
+    accountId: accountId || null,
+    ip,
+    createdAt: nowIso(),
+    expiresAt: new Date(nowMs + WEBAUTHN_CHALLENGE_TTL_MS).toISOString(),
+  };
+  DB.webauthnChallenges.push(rec);
+  return rec;
+}
+/* Challenges are single-use: any finish attempt that names one consumes
+ * it, success or failure — a ceremony can never be replayed. Returns the
+ * record only when it stands, is unexpired, and matches the purpose. */
+function takeChallenge(id, purpose) {
+  const idx = DB.webauthnChallenges.findIndex((c) => c.id === id);
+  if (idx < 0) return null;
+  const rec = DB.webauthnChallenges[idx];
+  DB.webauthnChallenges.splice(idx, 1);
+  if (rec.purpose !== purpose) return null;
+  if (Date.now() > new Date(rec.expiresAt).getTime()) return null;
+  return rec;
+}
+function parseClientData(b64) {
+  try { return JSON.parse(wa.b64urlDecode(String(b64 || '')).toString('utf8')); } catch { return null; }
+}
+function clientDataOk(cd, type, challenge) {
+  return !!cd && cd.type === type && cd.challenge === challenge && cd.origin === WEBAUTHN_ORIGIN;
+}
+function authDataOk(ad) {
+  return !!ad && ad.rpIdHash.length === RP_ID_HASH.length &&
+    crypto.timingSafeEqual(ad.rpIdHash, RP_ID_HASH) && ad.flags.up;
+}
+function findAccount(identifier) {
+  return DB.accounts.find((a) =>
+    a.email === identifier ||
+    a.name.toLowerCase() === identifier ||
+    a.email.split('@')[0] === identifier) || null;
+}
+
+/* ------------------------------------------------------------------ */
+/* API actions (names mirror the artifact's published actions)         */
+/* ------------------------------------------------------------------ */
+
+const api = {
+  getgatestate() {
+    return { ok: true, hasAccounts: DB.accounts.some((a) => a.role === 'administrator'), memberCount: DB.accounts.filter((a) => a.role !== 'administrator-scarlet').length };
+  },
+
+  createaccount(body, req) {
+    // ADV-03: creation is throttled per connection, the same shape as
+    // sign-in, so a scripted flood of sign-ups cannot swell the data file.
+    const createKey = 'create|' + (req.socket.remoteAddress || '');
+    if (throttled(createKey, 12)) return { ok: false, error: 'Too many accounts are being created from this connection. Please wait a few minutes and try again.' };
+    noteAttempt(createKey);
+    const name = String(body.name || '').trim();
+    const email = String(body.email || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    if (!name || !email || !password) return { ok: false, error: 'Please fill in your name, email, and a password.' };
+    if (password.length < 8) return { ok: false, error: 'Please choose a password of at least 8 characters.' };
+    if (body.rightsAccepted !== true) {
+      return { ok: false, error: 'Account creation needs the rights agreement accepted — please read it and tick the box.' };
+    }
+    if (DB.accounts.some((a) => a.email === email)) return { ok: false, error: 'An account with that email already stands. Try signing in.' };
+    if (DB.accounts.some((a) => a.name.toLowerCase() === name.toLowerCase())) return { ok: false, error: 'That name is taken. Please choose another.' };
+
+    const adminExists = DB.accounts.some((a) => a.role === 'administrator');
+    let role = 'member';
+    if (!adminExists) {
+      // The first member account is the Administrator's — it must be claimed
+      // with the one-time setup token so no stranger can take the door.
+      if (!SETUP_TOKEN || !timingEq(body.setupToken || '', SETUP_TOKEN)) {
+        return { ok: false, error: 'The Administrator account for this door has not been claimed yet. If you are the Administrator, enter the setup token from the door\u2019s runbook.' };
+      }
+      role = 'administrator';
+    }
+    const acct = {
+      id: uid(), name, email, passHash: hashSecret(password), role, authType: 'password',
+      createdAt: nowIso(), rightsAcceptedAt: nowIso(), termsVersion: TERMS_VERSION,
+    };
+    DB.accounts.push(acct);
+    saveData();
+    const token = openSession(acct, req);
+    return { ok: true, token, account: publicAccount(acct) };
+  },
+
+  signin(body, req) {
+    const identifier = String(body.identifier || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    const key = identifier + '|' + (req.socket.remoteAddress || '');
+    if (throttled(key)) return { ok: false, error: 'Too many tries. Please wait a few minutes and try again.' };
+    const acct = DB.accounts.find((a) =>
+      a.email === identifier ||
+      a.name.toLowerCase() === identifier ||
+      a.email.split('@')[0] === identifier);
+    // Door law (Joe, 2026-12-20): the Administrator's door opens by his
+    // fingerprint alone. A password never opens it — not even the right one.
+    if (acct && acct.role === 'administrator') {
+      noteAttempt(key);
+      return { ok: false, error: 'The Administrator signs in with his fingerprint passkey. Passwords do not open that door.' };
+    }
+    if (!acct || !verifySecret(password, acct.passHash)) {
+      noteAttempt(key);
+      return { ok: false, error: 'That name and password do not match. Please try again.' };
+    }
+    attempts.delete(key);
+    const token = openSession(acct, req);
+    return { ok: true, token, account: publicAccount(acct) };
+  },
+
+  signout(body, req) {
+    const ctx = requireSession(req);
+    if (!ctx) return { ok: true };
+    const { session, acct } = ctx;
+    const durationSec = Math.max(0, Math.round((Date.now() - new Date(session.createdAt).getTime()) / 1000));
+    DB.sessions = DB.sessions.filter((x) => x.id !== session.id);
+    ledgerPush(acct, 'signout', req, session.id, durationSec);
+    saveData();
+    return { ok: true };
+  },
+
+  getsession(body, req) {
+    const ctx = requireSession(req);
+    if (!ctx) return { ok: false, error: 'Your session has expired. Please sign in again.' };
+    const { acct } = ctx;
+    const out = {
+      ok: true,
+      account: publicAccount(acct),
+      acknowledgment: ackOf(acct.id),
+      entitlements: entitlementsOf(acct.id),
+      passkeys: passkeysOf(acct.id).map(publicPasskey),
+      hasBook: hasGrant(acct, 'BOOK'),
+      hasPlayer: hasGrant(acct, 'PLAYER_LIFETIME'),
+      hasGameMaster: hasGrant(acct, 'GAME_MASTER'),
+      bookReaderUrl: hasGrant(acct, 'BOOK') ? DB.settings.bookReaderUrl : '',
+      gameUrl: hasGrant(acct, 'PLAYER_LIFETIME') ? DB.settings.gameUrl : '',
+    };
+    if (isAdmin(acct)) {
+      out.members = DB.accounts.map((a) => ({
+        ...publicAccount(a),
+        entitlements: entitlementsOf(a.id),
+        acknowledgment: !!ackOf(a.id),
+        signinCount: DB.ledger.filter((l) => l.accountId === a.id && l.event === 'signin').length,
+      }));
+      out.giftCodes = DB.giftCodes.slice().reverse();
+      out.pendingRecipients = DB.pendingRecipients.filter((p) => !p.fulfilledCodeId);
+      out.settings = DB.settings;
+    }
+    return out;
+  },
+
+  signacknowledgment(body, req) {
+    const ctx = requireSession(req);
+    if (!ctx) return { ok: false, error: 'Your session has expired. Please sign in again.' };
+    const signatureName = String(body.signatureName || '').trim();
+    if (!signatureName) return { ok: false, error: 'Please type your name as your signature.' };
+    if (ackOf(ctx.acct.id)) return { ok: true, acknowledgment: ackOf(ctx.acct.id), already: true };
+    const ack = { id: uid(), accountId: ctx.acct.id, signatureName, signedAt: nowIso(), termsVersion: TERMS_VERSION };
+    DB.acknowledgments.push(ack);
+    saveData();
+    return { ok: true, acknowledgment: ack };
+  },
+
+  creategiftcode(body, req) {
+    const ctx = requireSession(req);
+    if (!ctx || !isAdmin(ctx.acct)) return { ok: false, error: 'Only the Administrator can generate gift codes.' };
+    let personName = String(body.personName || '').trim();
+    let grant = String(body.grant || '');
+    let pendingId = null;
+    if (body.pendingId) {
+      const p = DB.pendingRecipients.find((x) => x.id === body.pendingId && !x.fulfilledCodeId);
+      if (!p) return { ok: false, error: 'That pending entry no longer stands.' };
+      personName = p.name; grant = p.suggestedGrant; pendingId = p.id;
+    }
+    if (!personName) return { ok: false, error: 'Please name the person this gift is for.' };
+    if (!GRANTS.includes(grant)) return { ok: false, error: 'Please choose what the gift grants.' };
+    if (!GIFTABLE_GRANTS.includes(grant)) return { ok: false, error: 'Gift codes grant the Book or Player Lifetime only — never Game Master, never the Administrator suite.' };
+    const rec = {
+      id: uid(), code: newGiftCode(), personName, grant, status: 'unredeemed',
+      createdAt: nowIso(), createdBy: ctx.acct.name, redeemedBy: null, redeemedAt: null, revokedAt: null, pendingId,
+      kind: 'forge',
+    };
+    DB.giftCodes.push(rec);
+    if (pendingId) {
+      const p = DB.pendingRecipients.find((x) => x.id === pendingId);
+      if (p) p.fulfilledCodeId = rec.id;
+    }
+    saveData();
+    return { ok: true, giftCode: rec };
+  },
+
+  revokegiftcode(body, req) {
+    const ctx = requireSession(req);
+    if (!ctx || !isAdmin(ctx.acct)) return { ok: false, error: 'Only the Administrator can revoke gift codes.' };
+    const rec = DB.giftCodes.find((c) => c.id === body.id || (body.code && normGiftCode(c.code) === normGiftCode(body.code)));
+    if (!rec) return { ok: false, error: 'That gift code was not found.' };
+    if (rec.status === 'redeemed') return { ok: false, error: 'That gift has already been redeemed, so it cannot be withdrawn.' };
+    if (rec.status === 'revoked') return { ok: false, error: 'That gift was already withdrawn.' };
+    rec.status = 'revoked'; rec.revokedAt = nowIso();
+    saveData();
+    return { ok: true, giftCode: rec };
+  },
+
+  redeemgiftcode(body, req) {
+    const ctx = requireSession(req);
+    if (!ctx) return { ok: false, error: 'Your session has expired. Please sign in again.' };
+    if (!ackOf(ctx.acct.id)) {
+      return { ok: false, error: 'Please sign the work-in-progress acknowledgment first — the same step as buying — then enter your gift code.' };
+    }
+    const input = normGiftCode(body.code);
+    let rec = input ? DB.giftCodes.find((c) => normGiftCode(c.code) === input) : null;
+    if (!rec && input) {
+      // Joe's coupon law (2026-12-10, reaffirmed 2026-12-20): for Geneva
+      // and Brett the coupon IS their own full name, bound to their
+      // standing pending gift entries. The first redemption writes the
+      // gift's record — so the Administrator's list shows it, the
+      // pending entry stands fulfilled, and no second redemption of the
+      // name can ever stand.
+      const p = DB.pendingRecipients.find((x) => !x.fulfilledCodeId && x.couponName && normGiftCode(x.couponName) === input);
+      if (p && GIFTABLE_GRANTS.includes(p.suggestedGrant)) {
+        rec = {
+          id: uid(), code: p.couponName, personName: p.couponName, grant: p.suggestedGrant, status: 'unredeemed',
+          createdAt: nowIso(), createdBy: 'Joe (coupon law — the name is the code)', redeemedBy: null, redeemedAt: null,
+          revokedAt: null, pendingId: p.id, kind: 'name',
+        };
+        DB.giftCodes.push(rec);
+        p.fulfilledCodeId = rec.id;
+        saveData();
+      }
+    }
+    if (!rec) return { ok: false, error: 'That code doesn\u2019t match any gift. Please check it and try again.' };
+    if (!GIFTABLE_GRANTS.includes(rec.grant)) {
+      return { ok: false, error: 'That gift cannot be redeemed — gift codes never carry Game Master or the Administrator suite.' };
+    }
+    if (rec.status === 'revoked') return { ok: false, error: 'That gift was withdrawn. Please ask the Forge about it.' };
+    if (rec.status === 'redeemed') return { ok: false, error: 'That gift code has already been used.' };
+    if (hasGrant(ctx.acct, rec.grant)) {
+      return { ok: false, error: `You already have ${GRANT_LABEL[rec.grant]}. This code has NOT been used — please give it to someone else.`, notConsumed: true };
+    }
+    rec.status = 'redeemed'; rec.redeemedBy = ctx.acct.id; rec.redeemedAt = nowIso();
+    const ent = { id: uid(), accountId: ctx.acct.id, grant: rec.grant, sourceCodeId: rec.id, grantedAt: nowIso() };
+    DB.entitlements.push(ent);
+    saveData();
+    return { ok: true, entitlement: ent, grant: rec.grant, message: `The gift is yours: ${GRANT_LABEL[rec.grant]}.` };
+  },
+
+  resetpassword(body, req) {
+    // Door law (Joe, 2026-12-20): the Administrator's door opens by his
+    // fingerprint alone, and Scarlet's door by her own key alone. A
+    // password reset would be a recovery path through a door that is not
+    // the caller's to open — so the path is closed. There is no password
+    // to reset: the Administrator has none once his fingerprint stands,
+    // and Scarlet's key is hers alone and is never reset by anyone.
+    return { ok: false, error: 'There is no password to reset. The Administrator\u2019s door opens by fingerprint only, and Scarlet\u2019s door by her own key alone.' };
+  },
+
+  /* New with the domain home: the sign-in ledger (Joe, 2026-12-17 21:20). */
+  adminledger(body, req) {
+    const ctx = requireSession(req);
+    if (!ctx || !isAdmin(ctx.acct)) return { ok: false, error: 'Only the Administrator can read the sign-in ledger.' };
+    const entries = DB.ledger.slice().reverse().slice(0, 500);
+    const summary = DB.accounts.map((a) => {
+      const mine = DB.ledger.filter((l) => l.accountId === a.id);
+      const signins = mine.filter((l) => l.event === 'signin');
+      const totalSec = mine.filter((l) => l.event === 'signout').reduce((s, l) => s + (l.durationSec || 0), 0);
+      const last = signins[0];
+      return {
+        name: a.name, role: a.role,
+        signinCount: signins.length, totalSec,
+        lastSigninAt: last ? last.at : null, lastWhere: last ? last.where : null,
+      };
+    });
+    return { ok: true, entries, summary };
+  },
+
+  adminsettings(body, req) {
+    const ctx = requireSession(req);
+    if (!ctx || !isAdmin(ctx.acct)) return { ok: false, error: 'Only the Administrator can change the door\u2019s settings.' };
+    if (body.bookReaderUrl !== undefined) DB.settings.bookReaderUrl = String(body.bookReaderUrl).trim();
+    if (body.gameUrl !== undefined) DB.settings.gameUrl = String(body.gameUrl).trim();
+    saveData();
+    return { ok: true, settings: DB.settings };
+  },
+
+  /* Passkeys. Registration rides a live session (the Administrator's claim
+   * returns one, so his fingerprint is enrolled in the same sitting).
+   * Authentication is usernameless: a discoverable credential, one touch,
+   * and the holder is signed in as whoever the credential belongs to —
+   * Joe's credential carries the Administrator account, so his fingerprint
+   * signs him in AS ADMINISTRATOR. Scarlet's door is separate: her own
+   * key, untouched by all of this. */
+  passkeyregisterstart(body, req) {
+    const ctx = requireSession(req);
+    if (!ctx) return { ok: false, error: 'Your session has expired. Please sign in again.' };
+    const rec = newChallenge('register', ctx.acct.id, req);
+    if (!rec) return { ok: false, error: 'Too many passkey ceremonies are standing open. Please finish one or wait a few minutes.' };
+    saveData();
+    return {
+      ok: true,
+      challengeId: rec.id,
+      publicKey: {
+        challenge: rec.challenge,
+        rp: { id: WEBAUTHN_RP_ID, name: WEBAUTHN_RP_NAME },
+        user: {
+          id: wa.b64urlEncode(Buffer.from(ctx.acct.id, 'utf8')),
+          name: ctx.acct.email,
+          displayName: ctx.acct.name,
+        },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+        timeout: WEBAUTHN_CHALLENGE_TTL_MS,
+        attestation: 'none',
+        authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+        excludeCredentials: passkeysOf(ctx.acct.id).map((p) => ({ type: 'public-key', id: p.credentialId })),
+      },
+    };
+  },
+
+  passkeyregisterfinish(body, req) {
+    const ctx = requireSession(req);
+    if (!ctx) return { ok: false, error: 'Your session has expired. Please sign in again.' };
+    const fail = (error) => { saveData(); return { ok: false, error }; };
+    const rec = takeChallenge(String(body.challengeId || ''), 'register');
+    if (!rec) return fail('That passkey ceremony has expired or was already used. Please try again.');
+    if (rec.accountId !== ctx.acct.id) return fail('That passkey ceremony belongs to a different account.');
+    const resp = body.response || {};
+    const cd = parseClientData(resp.clientDataJSON);
+    if (!clientDataOk(cd, 'webauthn.create', rec.challenge)) {
+      return fail('The passkey answer did not match this door. Please try again.');
+    }
+    let attObj = null;
+    try {
+      const decoded = wa.cborDecode(wa.b64urlDecode(String(resp.attestationObject || '')));
+      attObj = decoded.value;
+    } catch { attObj = null; }
+    if (!attObj || !(attObj instanceof Map) || attObj.get('fmt') !== 'none') {
+      return fail('That passkey could not be read. Please try again.');
+    }
+    const ad = wa.parseAuthenticatorData(attObj.get('authData'));
+    if (!authDataOk(ad) || !ad.flags.uv || !ad.flags.at || !ad.attestedCredentialData) {
+      return fail('That passkey could not be verified. Please try again.');
+    }
+    const credentialId = wa.b64urlEncode(ad.attestedCredentialData.credentialId);
+    if (DB.passkeys.some((p) => p.credentialId === credentialId)) {
+      return fail('That passkey already stands at this door.');
+    }
+    let jwk;
+    try { jwk = wa.coseToJwk(ad.attestedCredentialData.credentialPublicKey); }
+    catch { return fail('That passkey\u2019s key could not be read. Please try again.'); }
+    const pk = {
+      id: uid(), accountId: ctx.acct.id, credentialId, publicKeyJwk: jwk,
+      signCount: ad.signCount,
+      label: String(body.label || 'Phone fingerprint').slice(0, 60) || 'Phone fingerprint',
+      createdAt: nowIso(), lastUsedAt: null,
+    };
+    DB.passkeys.push(pk);
+    // Door law: once the Administrator's fingerprint stands, his password
+    // is burned — no password exists for that door ever again.
+    if (ctx.acct.role === 'administrator') {
+      ctx.acct.passHash = 'passkey-only';
+      ctx.acct.authType = 'passkey';
+    }
+    saveData();
+    return { ok: true, passkey: publicPasskey(pk) };
+  },
+
+  passkeyauthstart(body, req) {
+    const identifier = String(body.identifier || '').trim().toLowerCase();
+    let acct = null;
+    if (identifier) {
+      acct = findAccount(identifier);
+      if (!acct || passkeysOf(acct.id).length === 0) {
+        return { ok: false, error: 'No passkey stands for that account yet. Sign in the usual way, then add a passkey from your account home.' };
+      }
+    }
+    const rec = newChallenge('auth', acct ? acct.id : null, req);
+    if (!rec) return { ok: false, error: 'Too many passkey sign-ins are standing open. Please wait a few minutes and try again.' };
+    saveData();
+    return {
+      ok: true,
+      challengeId: rec.id,
+      publicKey: {
+        challenge: rec.challenge,
+        rpId: WEBAUTHN_RP_ID,
+        timeout: WEBAUTHN_CHALLENGE_TTL_MS,
+        userVerification: 'required',
+        allowCredentials: acct
+          ? passkeysOf(acct.id).map((p) => ({ type: 'public-key', id: p.credentialId }))
+          : [],
+      },
+    };
+  },
+
+  passkeyauthfinish(body, req) {
+    const fail = (error) => { saveData(); return { ok: false, error }; };
+    const rec = takeChallenge(String(body.challengeId || ''), 'auth');
+    if (!rec) return fail('That sign-in has expired or was already used. Please try again.');
+    const credentialId = String(body.id || body.rawId || '');
+    const pk = DB.passkeys.find((p) => p.credentialId === credentialId);
+    if (!pk) return fail('That passkey is not known at this door.');
+    if (rec.accountId && rec.accountId !== pk.accountId) {
+      return fail('That passkey does not belong to the account that asked. Please try again.');
+    }
+    const acct = accountById(pk.accountId);
+    if (!acct) return fail('That passkey\u2019s account no longer stands.');
+    const resp = body.response || {};
+    const clientDataJSON = wa.b64urlDecode(String(resp.clientDataJSON || ''));
+    const cd = parseClientData(resp.clientDataJSON);
+    if (!clientDataOk(cd, 'webauthn.get', rec.challenge)) {
+      return fail('The passkey answer did not match this door. Please try again.');
+    }
+    const authenticatorData = wa.b64urlDecode(String(resp.authenticatorData || ''));
+    const ad = wa.parseAuthenticatorData(authenticatorData);
+    if (!authDataOk(ad) || !ad.flags.uv) {
+      return fail('That passkey could not be verified. Please try again.');
+    }
+    let verified = false;
+    try {
+      verified = wa.verifyAssertion({
+        publicKeyJwk: pk.publicKeyJwk,
+        authenticatorData,
+        clientDataJSON,
+        signature: wa.b64urlDecode(String(resp.signature || '')),
+      });
+    } catch { verified = false; }
+    if (!verified) return fail('That fingerprint answer could not be verified. Please try again.');
+    // Clone check: a copied authenticator replays an old counter.
+    if (!(ad.signCount > pk.signCount || (ad.signCount === 0 && pk.signCount === 0))) {
+      return fail('That passkey answer looks like a copy. Please use the original device.');
+    }
+    pk.signCount = ad.signCount;
+    pk.lastUsedAt = nowIso();
+    saveData();
+    const token = openSession(acct, req);
+    return { ok: true, token, account: publicAccount(acct) };
+  },
+};
+
+function publicAccount(a) {
+  return { id: a.id, name: a.name, email: a.email, role: a.role, createdAt: a.createdAt, termsVersion: a.termsVersion };
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP layer                                                          */
+/* ------------------------------------------------------------------ */
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (c) => { data += c; if (data.length > 1e6) req.destroy(); });
+    req.on('end', () => { try { resolve(data ? JSON.parse(data) : {}); } catch { resolve({}); } });
+    req.on('error', reject);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  if (req.method === 'POST' && url.pathname.startsWith('/api/')) {
+    const name = url.pathname.slice(5).toLowerCase();
+    const fn = api[name];
+    if (!fn) { res.writeHead(404, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ ok: false, error: 'Unknown action.' })); }
+    const body = await readBody(req);
+    try {
+      const out = fn(body, req);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(out));
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'The door stumbled. Please try again.' }));
+    }
+    return;
+  }
+  if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(PAGE);
+  }
+  if (req.method === 'GET' && url.pathname === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true, service: 'drexton-forge-account-door' }));
+  }
+  res.writeHead(404, { 'Content-Type': 'text/plain' });
+  res.end('Not found');
+});
+
+/* ------------------------------------------------------------------ */
+/* The page — the house black-and-gold system (Front Door reference)   */
+/* ------------------------------------------------------------------ */
+
+const PAGE = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0a0906">
+<meta name="description" content="The Account Door of Drexton Forge Writing and Invention LLC — sign in to the World of Candomire.">
+<title>Drexton Forge — Account Door</title>
+<style>
+  :root{
+    --ink:#0a0906; --coal:#12100b; --panel:#171410; --panel2:#201b12;
+    --edge:#3a3222; --edge2:#2a2517;
+    --gold:#d9a441; --gold-bright:#f2c96b; --gold-pale:#ffe9b0; --gold-deep:#9a6f22;
+    --text:#f3ead6; --soft:#cdbf9f; --dim:#9d8d68;
+    --serif:Georgia,'Iowan Old Style','Times New Roman',serif;
+    --ui:'Segoe UI',system-ui,-apple-system,'Helvetica Neue',sans-serif;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;color:var(--text);font-family:var(--serif);
+    background:
+      radial-gradient(900px 480px at 85% -80px, rgba(217,164,65,.14), transparent 60%),
+      radial-gradient(700px 420px at 8% 0%, rgba(217,164,65,.08), transparent 55%),
+      linear-gradient(180deg,#100e09 0%, #0a0906 45%, #060504 100%);
+    min-height:100vh;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+  ::selection{background:rgba(217,164,65,.35)}
+  a{color:var(--gold-bright)}
+  a:hover{color:var(--gold-pale)}
+  :focus-visible{outline:2px solid var(--gold-bright);outline-offset:2px}
+  .topbar{position:sticky;top:0;z-index:5;display:flex;align-items:center;justify-content:space-between;gap:16px;
+    padding:12px 20px;background:rgba(10,9,6,.72);border-bottom:1px solid var(--edge2);backdrop-filter:blur(6px);
+    box-shadow:0 1px 0 rgba(217,164,65,.12)}
+  .brand{font-family:var(--serif);line-height:1.15}
+  .brand .b1{color:var(--gold-bright);font-size:19px;font-weight:600;letter-spacing:.14em}
+  .brand .b2{color:var(--soft);font-size:12px;letter-spacing:.08em}
+  .nav{display:flex;gap:18px;align-items:center;font-family:var(--ui);font-size:12px;letter-spacing:.12em;text-transform:uppercase}
+  .nav a{color:var(--gold);text-decoration:none}
+  .nav a:hover{color:var(--gold-pale);text-decoration:underline}
+  .wrap{max-width:880px;margin:0 auto;padding:28px 18px 60px}
+  h1{font-weight:normal;color:var(--gold-pale);font-size:30px;letter-spacing:.01em;margin:.2em 0 .1em}
+  h2{font-weight:normal;color:var(--gold-bright);font-size:21px;margin:1.2em 0 .5em;padding-bottom:8px;border-bottom:1px solid var(--edge2)}
+  h3{font-weight:normal;color:var(--gold-pale);font-size:16px;margin:1em 0 .3em}
+  p,li{color:var(--soft);line-height:1.55}
+  .panel{background:linear-gradient(180deg,var(--panel),var(--coal));border:1px solid var(--edge2);border-radius:12px;
+    padding:22px 24px;margin:18px 0;box-shadow:0 10px 30px rgba(0,0,0,.35)}
+  .scrollx{overflow-x:auto;-webkit-overflow-scrolling:touch}
+  .price{width:100%;border-collapse:collapse;margin:8px 0}
+  .price td{padding:8px 6px;border-bottom:1px solid var(--edge2);color:var(--soft);vertical-align:top}
+  .price tr:last-child td{border-bottom:none}
+  .price td:last-child{text-align:right;color:var(--gold-pale);white-space:nowrap}
+  label{display:block;font-family:var(--ui);font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--dim);margin:12px 0 5px}
+  input[type=text],input[type=email],input[type=password],select{
+    width:100%;padding:11px 12px;background:#0d0b07;border:1px solid var(--edge);border-radius:7px;color:var(--text);font-size:16px;font-family:var(--serif);
+    transition:border-color .15s ease, box-shadow .15s ease}
+  input[type=text]:hover,input[type=email]:hover,input[type=password]:hover,select:hover{border-color:#4d4230}
+  input[type=text]:focus,input[type=email]:focus,input[type=password]:focus,select:focus{
+    border-color:var(--gold);box-shadow:0 0 0 3px rgba(217,164,65,.18);outline:none}
+  ::placeholder{color:#6f6247}
+  input[type=checkbox]{accent-color:var(--gold)}
+  button{cursor:pointer;border:1px solid var(--gold-deep);border-radius:8px;padding:11px 18px;font-family:var(--ui);
+    letter-spacing:.1em;text-transform:uppercase;font-size:13px;color:#171106;
+    background:linear-gradient(180deg,var(--gold-bright),var(--gold));
+    transition:filter .15s ease, background .15s ease, transform .05s ease}
+  button:hover:not(:disabled){filter:brightness(1.07)}
+  button:active:not(:disabled){transform:translateY(1px)}
+  button.plain{background:transparent;color:var(--gold-bright)}
+  button.plain:hover:not(:disabled){background:rgba(217,164,65,.08);filter:none}
+  button.hero{display:block;width:100%;padding:16px 18px;font-size:15px;letter-spacing:.12em;border-radius:10px;
+    box-shadow:0 2px 14px rgba(217,164,65,.22)}
+  button:disabled{opacity:.55;cursor:wait}
+  .row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+  .divider{display:flex;align-items:center;gap:12px;margin:22px 0 4px;color:var(--dim);
+    font-family:var(--ui);font-size:11px;letter-spacing:.14em;text-transform:uppercase}
+  .divider::before,.divider::after{content:'';flex:1;height:1px;background:var(--edge2)}
+  .msg{margin:12px 0;padding:11px 14px;border-radius:8px;border:1px solid var(--edge);border-left:3px solid var(--gold);background:#14110a;color:var(--gold-pale);display:none}
+  .msg.ok{border-left-color:#7fae5c}
+  .msg.err{border-color:#7a3b2e;border-left:3px solid #b0563f;color:#f0b8a6}
+  .small{font-size:13px;color:var(--dim)}
+  .empty{border:1px dashed var(--edge);border-radius:8px;padding:14px 16px;color:var(--dim);text-align:center;background:rgba(255,255,255,.01)}
+  .agreement{max-height:190px;overflow:auto;border:1px solid var(--edge2);border-radius:8px;padding:12px 14px;background:#0d0b07}
+  .agreement p{font-size:14px}
+  .check{display:flex;gap:10px;align-items:flex-start;margin:12px 0}
+  .check input{margin-top:4px;width:18px;height:18px}
+  table.list{width:100%;border-collapse:collapse;font-size:14px}
+  table.list th{font-family:var(--ui);font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--dim);text-align:left;padding:6px;border-bottom:1px solid var(--edge);white-space:nowrap}
+  table.list td{padding:6px;border-bottom:1px solid var(--edge2);color:var(--soft);vertical-align:top}
+  .code{font-family:ui-monospace,Menlo,Consolas,monospace;color:var(--gold-pale);font-size:17px;letter-spacing:.06em}
+  #library p{border:1px solid var(--edge2);border-radius:8px;padding:12px 14px;background:#100d08;margin:10px 0}
+  #library p a{font-size:17px;text-decoration:none}
+  #library p a:hover{text-decoration:underline}
+  #passkeyList p,#gifts p{margin:0;padding:9px 2px;border-bottom:1px solid var(--edge2)}
+  #passkeyList p:last-child,#gifts p:last-child{border-bottom:none}
+  #passkeyList p.empty,#gifts p.empty{border:1px dashed var(--edge)}
+  #pending p{margin:8px 0}
+  footer{border-top:1px solid var(--edge2);padding:22px 18px 30px;text-align:center;color:var(--dim);font-size:13px;line-height:1.9}
+  footer a{text-decoration:none}
+  footer a:hover{text-decoration:underline}
+  .hidden{display:none !important}
+  @media (max-width:640px){
+    .nav a:not(.keep){display:none}
+    h1{font-size:25px}
+    .wrap{padding:20px 12px 44px}
+    .panel{padding:18px 16px}
+    .topbar{padding:10px 14px}
+    button.hero{padding:15px 14px;font-size:14px}
+  }
+  @media (prefers-reduced-motion: reduce){
+    html{scroll-behavior:auto}
+    *{transition:none !important}
+  }
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="brand"><div class="b1">DREXTON FORGE</div><div class="b2">Writing and Invention LLC</div></div>
+  <div class="nav">
+    <a href="https://muse.ai/s/drexton-forge-front-door-2-xvf6xwqqxorsxnh/mUhtpqeJqJWgdlmravoJNfoqS7vj0vIjiWxyEhYayCQ">Front Door</a>
+    <a href="https://muse.ai/s/the-music-room-the-world-of-candomire-xmj70jekxaajs/iQ4CuNbWUmKh3TbvPue2CENCRh-8ZlbCTS4qRznNGMs">The Music Room</a>
+    <a href="https://muse.ai/s/the-studios-of-candomire-zf6xexv18xpnxoxz/-eg6Bx8kMg-dTi-iTJMw6qxVSbKmQiSevXs9lJB6wcc">The Studios</a>
+    <a class="keep hidden" href="#" id="navSignOut">Sign Out</a>
+  </div>
+</div>
+
+<div class="wrap">
+  <h1>The Account Door</h1>
+  <p>One door in, one door out. Your account is your key to the World of Candomire — the book, the game, and everything the Forge builds next.</p>
+
+  <div id="msg" class="msg" role="status" aria-live="polite"></div>
+
+  <!-- Signed-out gate -->
+  <div id="gate">
+    <div class="panel">
+      <h2 style="margin-top:0">Sign In</h2>
+      <button class="hero" id="btnPasskeySignIn">Sign In with a Passkey</button>
+      <p class="small" style="text-align:center;margin:10px 0 0">One touch of your fingerprint or face — no name, no password to type. The Administrator signs in this way, and only this way.</p>
+      <div class="divider"><span>Or with your password</span></div>
+      <label for="siId">Email or name</label>
+      <input type="text" id="siId" autocomplete="username">
+      <label for="siPw">Password</label>
+      <input type="password" id="siPw" autocomplete="current-password">
+      <div class="row" style="margin-top:16px"><button class="plain" id="btnSignIn">Sign In</button></div>
+    </div>
+
+    <div class="panel">
+      <h2 style="margin-top:0">Create Your Account</h2>
+      <p id="firstNote" class="small hidden">The first account created at this door becomes the Administrator account and needs the setup token from the door's runbook.</p>
+      <label for="caName">Your name</label>
+      <input type="text" id="caName" autocomplete="name">
+      <label for="caEmail">Email</label>
+      <input type="email" id="caEmail" autocomplete="email">
+      <label for="caPw">Password</label>
+      <input type="password" id="caPw" autocomplete="new-password">
+      <div id="setupRow" class="hidden">
+        <label for="caSetup">Setup token (Administrator only)</label>
+        <input type="text" id="caSetup">
+      </div>
+      <h3>The Rights Agreement</h3>
+      <div class="agreement" id="rightsText"></div>
+      <div class="check">
+        <input type="checkbox" id="caRights">
+        <label for="caRights" style="margin:0;text-transform:none;letter-spacing:0;font-size:14px;color:var(--soft);font-family:var(--serif)">I have read the Rights Agreement and I sign it by creating my account.</label>
+      </div>
+      <div class="row"><button id="btnCreate">Create Account &amp; Sign the Agreement</button></div>
+    </div>
+
+    <div class="panel">
+      <h2 style="margin-top:0">The Price Sheet</h2>
+      <div class="scrollx"><table class="price">
+        <tr><td><strong style="color:var(--gold-pale)">Volume One — the Book</strong><br><span class="small">Buy it once and it is yours to download and keep — the PDF and the audiobook.</span></td><td>$10 &middot; $10.29 total</td></tr>
+        <tr><td><strong style="color:var(--gold-pale)">The Audiobook</strong><br><span class="small">Volume One, narrated, on its own.</span></td><td>$10</td></tr>
+        <tr><td><strong style="color:var(--gold-pale)">Player</strong><br><span class="small">The game, the lore book, the rule books, and the music — everything except the novels, which stand apart.</span></td><td>$10 / month</td></tr>
+        <tr><td><strong style="color:var(--gold-pale)">Game Master</strong><br><span class="small">Everything at Player level, and build your own game.</span></td><td>$15 / month</td></tr>
+        <tr><td><strong style="color:var(--gold-pale)">Volume Two</strong></td><td>To be announced</td></tr>
+      </table></div>
+      <p class="small">A Player Lifetime pass, the Forge&rsquo;s gift, includes the book as well; the monthly Player subscription does not — Book One stands apart at $10, bought on its own.</p>
+      <p><strong style="color:var(--gold-pale)">To buy:</strong> send the total to <span class="code">$DrextonForge</span> on Cash App, and put your account name and what you are buying in the payment note. Your access is switched on as soon as your payment is verified. Totals include taxes and fees.</p>
+    </div>
+  </div>
+
+  <!-- Signed-in home -->
+  <div id="home" class="hidden">
+    <div class="panel">
+      <h2 style="margin-top:0" id="helloLine">Welcome</h2>
+      <p id="standingLine" class="small"></p>
+      <div class="row">
+        <button class="plain" id="btnSignOut">Sign Out</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2 style="margin-top:0">Your Passkey</h2>
+      <p>A passkey is your fingerprint or face on your own phone — it signs you in with one touch, no password to remember or type. Your passkey opens your door and no one else's.</p>
+      <div id="passkeyList"></div>
+      <div class="row" style="margin-top:12px"><button class="plain" id="btnAddPasskey">Add a Passkey (Phone Fingerprint)</button></div>
+    </div>
+
+    <div class="panel" id="ackPanel">
+      <h2 style="margin-top:0">A Work in Progress — Your Acknowledgment</h2>
+      <p>Candomire is a work in progress — an ongoing, updating story and world. Chapters, places, and people grow and change as the work continues. Signing below acknowledges that you understand the world you are entering is still being built. Signing is the same step as buying, and it comes before gift codes can be redeemed.</p>
+      <div id="ackForm">
+        <label for="ackName">Type your name as your signature</label>
+        <input type="text" id="ackName">
+        <div class="row" style="margin-top:12px"><button id="btnAck">Sign the Acknowledgment</button></div>
+      </div>
+      <p id="ackDone" class="hidden" style="color:var(--gold-pale)"></p>
+    </div>
+
+    <div class="panel">
+      <h2 style="margin-top:0">The Library</h2>
+      <div id="library"></div>
+    </div>
+
+    <div class="panel">
+      <h2 style="margin-top:0">Redeem a Gift Code</h2>
+      <label for="gcCode">Gift code</label>
+      <input type="text" id="gcCode" placeholder="FORGE-XXXX-XXXX-XXXX-XXXX — or your own full name, if the Forge gave you a name coupon">
+      <div class="row" style="margin-top:12px"><button id="btnRedeem">Redeem</button></div>
+    </div>
+
+    <div class="panel">
+      <h2 style="margin-top:0">Your Gifts</h2>
+      <div id="gifts"></div>
+    </div>
+
+    <!-- Administrator suite -->
+    <div id="admin" class="hidden">
+      <div class="panel">
+        <h2 style="margin-top:0">Administrator — Gift Codes</h2>
+        <label for="ngPerson">Gift for (person's name)</label>
+        <input type="text" id="ngPerson">
+        <label for="ngGrant">What it grants</label>
+        <select id="ngGrant">
+          <option value="BOOK">The Book — Volume One (text + audiobook)</option>
+          <option value="PLAYER_LIFETIME">Player Lifetime</option>
+        </select>
+        <p class="small">Gift codes carry the Book or a Player Lifetime — never Game Master, never the Administrator suite.</p>
+        <div class="row" style="margin-top:12px"><button id="btnGen">Generate Gift Code</button></div>
+        <div id="newCode" style="margin-top:12px"></div>
+        <h3>Pending Gifts</h3>
+        <div id="pending"></div>
+        <h3>All Gift Codes</h3>
+        <div id="codeList"></div>
+      </div>
+
+      <div class="panel">
+        <h2 style="margin-top:0">Administrator — Members</h2>
+        <div id="members"></div>
+      </div>
+
+      <div class="panel">
+        <h2 style="margin-top:0">Administrator — Sign-In Ledger</h2>
+        <p class="small">Who signed in, when, for how long, where, and how often.</p>
+        <div id="ledgerSummary"></div>
+        <h3>Recent Sign-Ins</h3>
+        <div id="ledger"></div>
+      </div>
+
+      <div class="panel">
+        <h2 style="margin-top:0">Administrator — The Door's Settings</h2>
+        <label for="setReader">Book Reader link (served only to members entitled to the book)</label>
+        <input type="text" id="setReader">
+        <label for="setGame">Game link (served only to Player and Game Master members)</label>
+        <input type="text" id="setGame">
+        <div class="row" style="margin-top:12px"><button id="btnSettings">Save Settings</button></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<footer>
+  &copy; 2026 Drexton Forge Writing and Invention LLC<br>
+  Written by Joseph (Pyra) Lanier and Scarlett Lanier<br>
+  Questions? Write to us at <a href="mailto:pyra@drextonforgewritingandinventionllc.com">pyra@drextonforgewritingandinventionllc.com</a><br>
+  The Prologue is free, forever.
+</footer>
+
+<script>
+var RIGHTS_TEXT = [
+  "RIGHTS AGREEMENT — Drexton Forge Writing and Invention LLC (terms version rights-v1-2026-12-17).",
+  "By creating an account and signing this agreement, you grant Drexton Forge Writing and Invention LLC the right to use the characters and content you create in the World of Candomire — in the books, the game, and the Forge's other works, now and in the future.",
+  "This grant gives you no ownership of Drexton Forge Writing and Invention LLC, no share of the company, and no royalties. What you build here belongs to the world it was built in; the Forge may use it without further payment or permission.",
+  "Your account, your purchases, and your gifts remain yours as described on this page. The Forge may update these terms; the version you signed is kept with your account."
+];
+document.getElementById('rightsText').innerHTML = RIGHTS_TEXT.map(function(p){return '<p>'+p+'</p>'}).join('');
+
+var token = localStorage.getItem('df_token') || '';
+var me = null;
+
+function msg(text, isErr){
+  var m = document.getElementById('msg');
+  m.textContent = text || '';
+  m.className = 'msg' + (isErr ? ' err' : (text ? ' ok' : ''));
+  m.style.display = text ? 'block' : 'none';
+  if (text) window.scrollTo({top:0, behavior:'smooth'});
+}
+function call(action, body){
+  return fetch('/api/' + action, {
+    method:'POST',
+    headers:{'Content-Type':'application/json','X-Session':token},
+    body: JSON.stringify(body || {})
+  }).then(function(r){ return r.json(); });
+}
+function withBusy(btn, p){
+  if (btn) btn.disabled = true;
+  return Promise.resolve(p).then(function(v){ if (btn) btn.disabled = false; return v; },
+    function(e){ if (btn) btn.disabled = false; throw e; });
+}
+function fmtDate(s){ if(!s) return '—'; var d=new Date(s); return d.toLocaleString(); }
+function fmtDur(sec){ if(sec==null) return '—'; var m=Math.floor(sec/60), h=Math.floor(m/60); return h>0 ? (h+'h '+(m%60)+'m') : (m+'m '+(sec%60)+'s'); }
+function b64urlToBuf(s){ s=String(s).replace(/-/g,'+').replace(/_/g,'/'); while(s.length%4) s+='='; var bin=atob(s); var b=new Uint8Array(bin.length); for(var i=0;i<bin.length;i++) b[i]=bin.charCodeAt(i); return b.buffer; }
+function bufToB64url(buf){ var b=new Uint8Array(buf); var s=''; for(var i=0;i<b.length;i++) s+=String.fromCharCode(b[i]); return btoa(s).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,''); }
+/* ADV-01: every string a person typed — account names, gift person
+ * names, passkey labels, signatures — is DATA, never markup. It is
+ * escaped before it is allowed anywhere near innerHTML, so a poisoned
+ * name can never run as script in an administrator's browser. */
+function esc(s){
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function(ch){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch];
+  });
+}
+
+function showGate(){
+  document.getElementById('gate').classList.remove('hidden');
+  document.getElementById('home').classList.add('hidden');
+  document.getElementById('navSignOut').classList.add('hidden');
+  call('getgatestate').then(function(g){
+    if (g && g.ok && !g.hasAccounts){
+      document.getElementById('firstNote').classList.remove('hidden');
+      document.getElementById('setupRow').classList.remove('hidden');
+    }
+  });
+}
+function showHome(){
+  document.getElementById('gate').classList.add('hidden');
+  document.getElementById('home').classList.remove('hidden');
+  document.getElementById('navSignOut').classList.remove('hidden');
+  refresh();
+}
+function refresh(){
+  return call('getsession').then(function(s){
+    if (!s.ok){ token=''; localStorage.removeItem('df_token'); showGate(); return; }
+    me = s;
+    document.getElementById('helloLine').textContent = 'Welcome, ' + s.account.name;
+    var roles = {administrator:'Administrator', 'administrator-scarlet':'Administrator — Scarlet', member:'Member'};
+    document.getElementById('standingLine').textContent =
+      (roles[s.account.role] || 'Member') + ' · account since ' + fmtDate(s.account.createdAt) +
+      ' · rights agreement ' + s.account.termsVersion;
+    // acknowledgment
+    if (s.acknowledgment){
+      document.getElementById('ackForm').classList.add('hidden');
+      var ad = document.getElementById('ackDone');
+      ad.classList.remove('hidden');
+      ad.textContent = 'Signed by ' + s.acknowledgment.signatureName + ' on ' + fmtDate(s.acknowledgment.signedAt) + '.';
+    } else {
+      document.getElementById('ackForm').classList.remove('hidden');
+      document.getElementById('ackDone').classList.add('hidden');
+    }
+    // passkeys
+    var pkEl = document.getElementById('passkeyList');
+    if (s.passkeys && s.passkeys.length){
+      pkEl.innerHTML = s.passkeys.map(function(p){
+        return '<p>' + esc(p.label) + ' — added ' + fmtDate(p.createdAt) +
+          (p.lastUsedAt ? ' · last used ' + fmtDate(p.lastUsedAt) : ' · not used yet') + '</p>';
+      }).join('');
+    } else {
+      pkEl.innerHTML = '<p class="empty">No passkey yet. Add one and this door opens with your fingerprint.</p>';
+    }
+    // library
+    var lib = [];
+    lib.push('<p><a href="' + esc(s.bookReaderUrl || '#') + '">Hear the Prologue — Free</a><br><span class="small">The Prologue is free for every signed-in member.</span></p>');
+    if (s.hasBook){
+      lib.push('<p><a href="' + esc(s.bookReaderUrl) + '">Read Volume One — the whole book</a><br><span class="small">Your standing at the Forge opens the book.</span></p>');
+      lib.push('<p><a href="' + esc(s.bookReaderUrl) + '">Listen to the Audiobook — Volume One</a><br><span class="small">Listen on the site anytime.</span></p>');
+    } else {
+      lib.push('<p>The whole book opens with a Book gift code, a Player Lifetime pass, or a purchase — see the price sheet. If someone gave you a code, redeem it below.</p>');
+    }
+    if (s.hasPlayer){
+      lib.push('<p><a href="' + esc(s.gameUrl) + '">Play — the Tabletop</a><br><span class="small">Your Player standing opens the game.</span></p>');
+    }
+    document.getElementById('library').innerHTML = lib.join('');
+    // gifts
+    var g = document.getElementById('gifts');
+    if (s.entitlements && s.entitlements.length){
+      g.innerHTML = s.entitlements.map(function(e){
+        return '<p>' + esc(e.grant.replace(/_/g,' ')) + ' — granted ' + fmtDate(e.grantedAt) + '</p>';
+      }).join('');
+    } else {
+      g.innerHTML = '<p class="empty">No gifts yet. A gift code from the Forge appears here when you redeem it.</p>';
+    }
+    // admin
+    var isAdmin = (s.account.role === 'administrator' || s.account.role === 'administrator-scarlet');
+    document.getElementById('admin').classList.toggle('hidden', !isAdmin);
+    if (isAdmin){
+      document.getElementById('pending').innerHTML = (s.pendingRecipients && s.pendingRecipients.length)
+        ? s.pendingRecipients.map(function(p){
+            return '<p>' + esc(p.name) + ' — ' + esc(p.suggestedGrant.replace(/_/g,' ')) +
+              ' <button class="plain" data-pending="' + esc(p.id) + '">Generate</button></p>';
+          }).join('')
+        : '<p class="empty">No pending gifts.</p>';
+      document.querySelectorAll('[data-pending]').forEach(function(b){
+        b.addEventListener('click', function(){ genCode({pendingId: b.getAttribute('data-pending')}); });
+      });
+      document.getElementById('codeList').innerHTML = (s.giftCodes && s.giftCodes.length)
+        ? '<div class="scrollx"><table class="list"><tr><th>Code</th><th>For</th><th>Grants</th><th>Status</th><th></th></tr>' +
+          s.giftCodes.map(function(c){
+            var st = c.status + (c.status==='redeemed' ? ' · ' + fmtDate(c.redeemedAt) : '');
+            var btn = c.status==='unredeemed' ? '<button class="plain" data-revoke="' + esc(c.id) + '">Revoke</button>' : '';
+            return '<tr><td class="code" style="font-size:13px">' + esc(c.code) + '</td><td>' + esc(c.personName) + '</td><td>' + esc(c.grant.replace(/_/g,' ')) + '</td><td>' + esc(st) + '</td><td>' + btn + '</td></tr>';
+          }).join('') + '</table></div>'
+        : '<p class="empty">No gift codes yet.</p>';
+      document.querySelectorAll('[data-revoke]').forEach(function(b){
+        b.addEventListener('click', function(){
+          call('revokegiftcode', {id: b.getAttribute('data-revoke')}).then(function(r){
+            msg(r.ok ? 'The gift was withdrawn.' : r.error, !r.ok); refresh();
+          });
+        });
+      });
+      document.getElementById('members').innerHTML = (s.members && s.members.length)
+        ? '<div class="scrollx"><table class="list"><tr><th>Name</th><th>Role</th><th>Acknowledged</th><th>Entitlements</th><th>Sign-ins</th></tr>' +
+          s.members.map(function(m){
+            return '<tr><td>' + esc(m.name) + '</td><td>' + esc(m.role) + '</td><td>' + (m.acknowledgment ? 'yes' : 'no') + '</td><td>' +
+              esc(m.entitlements.map(function(e){return e.grant.replace(/_/g,' ')}).join(', ') || '—') + '</td><td>' + m.signinCount + '</td></tr>';
+          }).join('') + '</table></div>'
+        : '<p class="empty">No members yet.</p>';
+      call('adminledger').then(function(L){
+        if (!L.ok) return;
+        document.getElementById('ledgerSummary').innerHTML =
+          '<div class="scrollx"><table class="list"><tr><th>Who</th><th>Sign-ins</th><th>Total time</th><th>Last sign-in</th><th>Where</th></tr>' +
+          L.summary.map(function(x){
+            return '<tr><td>' + esc(x.name) + '</td><td>' + x.signinCount + '</td><td>' + fmtDur(x.totalSec) + '</td><td>' + fmtDate(x.lastSigninAt) + '</td><td>' + esc(x.lastWhere || '—') + '</td></tr>';
+          }).join('') + '</table></div>';
+        document.getElementById('ledger').innerHTML =
+          '<div class="scrollx"><table class="list"><tr><th>When</th><th>Who</th><th>Event</th><th>Duration</th><th>Where</th></tr>' +
+          L.entries.map(function(e){
+            return '<tr><td>' + fmtDate(e.at) + '</td><td>' + esc(e.name || '—') + '</td><td>' + esc(e.event) + '</td><td>' + fmtDur(e.durationSec) + '</td><td>' + esc(e.where || '') + '</td></tr>';
+          }).join('') + '</table></div>';
+      });
+      if (s.settings){
+        document.getElementById('setReader').value = s.settings.bookReaderUrl || '';
+        document.getElementById('setGame').value = s.settings.gameUrl || '';
+      }
+    }
+  });
+}
+function genCode(body){
+  body = body || {};
+  if (!body.pendingId){
+    body.personName = document.getElementById('ngPerson').value;
+    body.grant = document.getElementById('ngGrant').value;
+  }
+  return call('creategiftcode', body).then(function(r){
+    if (!r.ok){ msg(r.error, true); return; }
+    document.getElementById('newCode').innerHTML =
+      '<p>For ' + esc(r.giftCode.personName) + ':</p><p class="code">' + esc(r.giftCode.code) + '</p>';
+    msg('Gift code generated for ' + r.giftCode.personName + '.');
+    refresh();
+  });
+}
+
+document.getElementById('btnSignIn').addEventListener('click', function(){
+  withBusy(this, call('signin', {identifier: document.getElementById('siId').value, password: document.getElementById('siPw').value})
+    .then(function(r){
+      if (!r.ok){ msg(r.error, true); return; }
+      token = r.token; localStorage.setItem('df_token', token);
+      msg('Signed in. Welcome to the Forge.');
+      showHome();
+    }));
+});
+// Joe's door: one touch. This handler reads no name and no password — the
+// passkey itself says whose door it opens.
+document.getElementById('btnPasskeySignIn').addEventListener('click', function(){
+  if (!window.PublicKeyCredential){ msg('This device does not offer passkeys.', true); return; }
+  var btn = this;
+  btn.disabled = true;
+  var done = function(){ btn.disabled = false; };
+  call('passkeyauthstart', {}).then(function(st){
+    if (!st.ok){ done(); msg(st.error, true); return; }
+    var opts = st.publicKey;
+    opts.challenge = b64urlToBuf(opts.challenge);
+    opts.allowCredentials = (opts.allowCredentials || []).map(function(c){ return {type:'public-key', id: b64urlToBuf(c.id)}; });
+    navigator.credentials.get({publicKey: opts}).then(function(cred){
+      call('passkeyauthfinish', {
+        challengeId: st.challengeId,
+        id: bufToB64url(cred.rawId),
+        rawId: bufToB64url(cred.rawId),
+        type: cred.type,
+        response: {
+          clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+          authenticatorData: bufToB64url(cred.response.authenticatorData),
+          signature: bufToB64url(cred.response.signature),
+          userHandle: cred.response.userHandle ? bufToB64url(cred.response.userHandle) : null
+        }
+      }).then(function(r){
+        done();
+        if (!r.ok){ msg(r.error, true); return; }
+        token = r.token; localStorage.setItem('df_token', token);
+        msg('Signed in. Welcome to the Forge.');
+        showHome();
+      });
+    }).catch(function(){ done(); msg('The passkey sign-in was cancelled.', true); });
+  }).catch(function(){ done(); msg('The door stumbled. Please try again.', true); });
+});
+document.getElementById('btnAddPasskey').addEventListener('click', function(){
+  if (!window.PublicKeyCredential){ msg('This device does not offer passkeys.', true); return; }
+  var btn = this;
+  btn.disabled = true;
+  var done = function(){ btn.disabled = false; };
+  call('passkeyregisterstart', {}).then(function(st){
+    if (!st.ok){ done(); msg(st.error, true); return; }
+    var opts = st.publicKey;
+    opts.challenge = b64urlToBuf(opts.challenge);
+    opts.user.id = b64urlToBuf(opts.user.id);
+    opts.excludeCredentials = (opts.excludeCredentials || []).map(function(c){ return {type:'public-key', id: b64urlToBuf(c.id)}; });
+    navigator.credentials.create({publicKey: opts}).then(function(cred){
+      call('passkeyregisterfinish', {
+        challengeId: st.challengeId,
+        id: bufToB64url(cred.rawId),
+        rawId: bufToB64url(cred.rawId),
+        type: cred.type,
+        label: 'Phone fingerprint',
+        response: {
+          clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+          attestationObject: bufToB64url(cred.response.attestationObject)
+        }
+      }).then(function(r){
+        done();
+        msg(r.ok ? 'Your passkey stands. This door now opens with your fingerprint.' : r.error, !r.ok);
+        refresh();
+      });
+    }).catch(function(){ done(); msg('Adding the passkey was cancelled.', true); });
+  }).catch(function(){ done(); msg('The door stumbled. Please try again.', true); });
+});
+document.getElementById('btnCreate').addEventListener('click', function(){
+  withBusy(this, call('createaccount', {
+    name: document.getElementById('caName').value,
+    email: document.getElementById('caEmail').value,
+    password: document.getElementById('caPw').value,
+    rightsAccepted: document.getElementById('caRights').checked,
+    setupToken: document.getElementById('caSetup').value
+  }).then(function(r){
+    if (!r.ok){ msg(r.error, true); return; }
+    token = r.token; localStorage.setItem('df_token', token);
+    msg('Your account stands, and the agreement is signed with it. Welcome to the Forge.');
+    showHome();
+  }));
+});
+function doSignOut(){
+  call('signout').then(function(){
+    token=''; localStorage.removeItem('df_token'); msg('Signed out. The door keeps your place.');
+    showGate();
+  });
+}
+document.getElementById('btnSignOut').addEventListener('click', doSignOut);
+document.getElementById('navSignOut').addEventListener('click', function(e){ e.preventDefault(); doSignOut(); });
+document.getElementById('btnAck').addEventListener('click', function(){
+  withBusy(this, call('signacknowledgment', {signatureName: document.getElementById('ackName').value}).then(function(r){
+    msg(r.ok ? 'The acknowledgment is signed and kept with your account.' : r.error, !r.ok);
+    refresh();
+  }));
+});
+document.getElementById('btnRedeem').addEventListener('click', function(){
+  withBusy(this, call('redeemgiftcode', {code: document.getElementById('gcCode').value}).then(function(r){
+    msg(r.ok ? r.message : r.error, !r.ok);
+    refresh();
+  }));
+});
+document.getElementById('btnGen').addEventListener('click', function(){ withBusy(this, genCode()); });
+document.getElementById('btnSettings').addEventListener('click', function(){
+  withBusy(this, call('adminsettings', {
+    bookReaderUrl: document.getElementById('setReader').value,
+    gameUrl: document.getElementById('setGame').value
+  }).then(function(r){ msg(r.ok ? 'Settings saved.' : r.error, !r.ok); refresh(); }));
+});
+
+if (token) { showHome(); } else { showGate(); }
+</script>
+</body>
+</html>`;
+
+loadData();
+if (require.main === module) {
+  server.listen(PORT, () => {
+    console.log(`Drexton Forge Account Door listening on :${PORT} (data: ${DATA_FILE})`);
+  });
+}
+module.exports = { server, api, _db: () => DB, _load: loadData, _save: saveData, _hashSecret: hashSecret, _emptyData: emptyData, _uid: uid, _nowIso: nowIso };
