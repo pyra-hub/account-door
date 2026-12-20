@@ -317,17 +317,22 @@ const api = {
     const name = String(body.name || '').trim();
     const email = String(body.email || '').trim().toLowerCase();
     const password = String(body.password || '');
-    if (!name || !email || !password) return { ok: false, error: 'Please fill in your name, email, and a password.' };
-    if (password.length < 8) return { ok: false, error: 'Please choose a password of at least 8 characters.' };
+    // The Administrator claim is judged first: his account takes NO
+    // password at all (Joe, 2026-12-20 ~14:46 — username, then fingerprint).
+    const claiming = !DB.accounts.some((a) => a.role === 'administrator');
+    if (!name || !email) return { ok: false, error: 'Please fill in your name and email.' };
+    if (!claiming) {
+      if (!password) return { ok: false, error: 'Please fill in your name, email, and a password.' };
+      if (password.length < 8) return { ok: false, error: 'Please choose a password of at least 8 characters.' };
+    }
     if (body.rightsAccepted !== true) {
       return { ok: false, error: 'Account creation needs the rights agreement accepted — please read it and tick the box.' };
     }
     if (DB.accounts.some((a) => a.email === email)) return { ok: false, error: 'An account with that email already stands. Try signing in.' };
     if (DB.accounts.some((a) => a.name.toLowerCase() === name.toLowerCase())) return { ok: false, error: 'That name is taken. Please choose another.' };
 
-    const adminExists = DB.accounts.some((a) => a.role === 'administrator');
     let role = 'member';
-    if (!adminExists) {
+    if (claiming) {
       // The first member account is the Administrator's — it must be claimed
       // with the one-time setup token so no stranger can take the door.
       if (!SETUP_TOKEN || !timingEq(body.setupToken || '', SETUP_TOKEN)) {
@@ -336,7 +341,13 @@ const api = {
       role = 'administrator';
     }
     const acct = {
-      id: uid(), name, email, passHash: hashSecret(password), role, authType: 'password',
+      id: uid(), name, email,
+      // A claimed Administrator account is born holding a hash of a secret
+      // nobody knows — there is no password to type, lose, or steal. The
+      // fingerprint laid down in the claim sitting is the only key; the
+      // moment it lands, passkeyregisterfinish burns even this placeholder.
+      passHash: role === 'administrator' ? hashSecret(crypto.randomBytes(32).toString('hex')) : hashSecret(password),
+      role, authType: 'password',
       createdAt: nowIso(), rightsAcceptedAt: nowIso(), termsVersion: TERMS_VERSION,
     };
     DB.accounts.push(acct);
@@ -354,15 +365,13 @@ const api = {
       a.email === identifier ||
       a.name.toLowerCase() === identifier ||
       a.email.split('@')[0] === identifier);
-    // Door law (Joe, 2026-12-20): the Administrator's door opens by his
-    // fingerprint alone. A password never opens it — not even the right one.
-    // Bootstrap exception (Joe, 2026-12-20 ~14:03, his own request — "sign
-    // me in directly on Chrome"): while the Administrator has NO passkey
-    // yet, his claim password may open the door so the fingerprint can be
-    // registered from a browser whose passkeys work. The exception seals
-    // itself: registering the passkey burns the password (passHash becomes
-    // 'passkey-only'), so this road exists exactly once and never reopens.
-    if (acct && acct.role === 'administrator' && passkeysOf(acct.id).length > 0) {
+    // Door law (Joe, 2026-12-20, final form ~14:46): the Administrator's
+    // door opens by his fingerprint alone — username, then fingerprint.
+    // His account is built with NO password: the claim lays down a hash of
+    // a secret nobody holds, and the fingerprint registered in the claim
+    // sitting burns even that. A password never opens his door, at any
+    // stage, for anyone — so the check does not even reach the password.
+    if (acct && acct.role === 'administrator') {
       noteAttempt(key);
       return { ok: false, error: 'The Administrator signs in with his fingerprint passkey. Passwords do not open that door.' };
     }
@@ -892,6 +901,7 @@ const PAGE = `<!DOCTYPE html>
       <input type="text" id="siId" autocomplete="username">
       <label for="siPw">Password</label>
       <input type="password" id="siPw" autocomplete="current-password">
+      <div class="check"><input type="checkbox" id="siShow"><label for="siShow" style="margin:0;text-transform:none;letter-spacing:0;font-size:14px;color:var(--soft);font-family:var(--serif)">Show password</label></div>
       <div class="row" style="margin-top:16px"><button class="plain" id="btnSignIn">Sign In</button></div>
     </div>
 
@@ -902,8 +912,12 @@ const PAGE = `<!DOCTYPE html>
       <input type="text" id="caName" autocomplete="name">
       <label for="caEmail">Email</label>
       <input type="email" id="caEmail" autocomplete="email">
+      <div id="caPwWrap">
       <label for="caPw">Password</label>
       <input type="password" id="caPw" autocomplete="new-password">
+      <div class="check"><input type="checkbox" id="caShow"><label for="caShow" style="margin:0;text-transform:none;letter-spacing:0;font-size:14px;color:var(--soft);font-family:var(--serif)">Show password</label></div>
+      </div>
+      <p id="caClaimNote" class="small hidden">The Administrator's key is his fingerprint — this account takes no password. Build the account, and the very next step of the building lays your fingerprint down as its only key.</p>
       <div id="setupRow" class="hidden">
         <label for="caSetup">Setup token (Administrator only)</label>
         <input type="text" id="caSetup">
@@ -1081,6 +1095,8 @@ function showGate(){
     if (g && g.ok && !g.hasAccounts){
       document.getElementById('firstNote').classList.remove('hidden');
       document.getElementById('setupRow').classList.remove('hidden');
+      document.getElementById('caPwWrap').classList.add('hidden');
+      document.getElementById('caClaimNote').classList.remove('hidden');
     }
   });
 }
@@ -1211,6 +1227,12 @@ function genCode(body){
   });
 }
 
+document.getElementById('siShow').addEventListener('change', function(){
+  document.getElementById('siPw').type = this.checked ? 'text' : 'password';
+});
+document.getElementById('caShow').addEventListener('change', function(){
+  document.getElementById('caPw').type = this.checked ? 'text' : 'password';
+});
 document.getElementById('btnSignIn').addEventListener('click', function(){
   withBusy(this, call('signin', {identifier: document.getElementById('siId').value, password: document.getElementById('siPw').value})
     .then(function(r){
@@ -1294,6 +1316,13 @@ document.getElementById('btnCreate').addEventListener('click', function(){
   }).then(function(r){
     if (!r.ok){ msg(r.error, true); return; }
     token = r.token; localStorage.setItem('df_token', token);
+    if (r.account && r.account.role === 'administrator'){
+      msg('Your account is built, Administrator. One step remains in the building: lay down your fingerprint — tap "Add a Passkey" below and touch the sensor. From that touch on, your fingerprint is the only key to this door.');
+      showHome();
+      var pkBtn = document.getElementById('btnAddPasskey');
+      if (pkBtn && pkBtn.scrollIntoView) pkBtn.scrollIntoView({ block: 'center' });
+      return;
+    }
     msg('Your account stands, and the agreement is signed with it. Welcome to the Forge.');
     showHome();
   }));
