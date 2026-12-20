@@ -565,6 +565,104 @@ const api = {
    * Joe's credential carries the Administrator account, so his fingerprint
    * signs him in AS ADMINISTRATOR. Scarlet's door is separate: her own
    * key, untouched by all of this. */
+  /* The Administrator's claim ceremony (Joe, 2026-12-20 ~15:02, his exact
+   * choreography): capture the fingerprint FIRST and use it as the lock.
+   * claimstart opens a registration ceremony with no account and no
+   * session — the fingerprint is captured before the account exists.
+   * claimfinish verifies the setup token and the rights agreement, then
+   * builds the Administrator account with that passkey already standing
+   * as its only key (passHash 'passkey-only' from birth) and opens his
+   * session: boom, he is in. */
+  claimstart(body, req) {
+    if (DB.accounts.some((a) => a.role === 'administrator')) {
+      return { ok: false, error: 'The Administrator account already stands at this door.' };
+    }
+    const key = 'claim|' + (req.socket.remoteAddress || '');
+    if (throttled(key, 12)) return { ok: false, error: 'Too many claim ceremonies from this connection. Please wait a few minutes.' };
+    noteAttempt(key);
+    const claimAccountId = uid();
+    const rec = newChallenge('claim', claimAccountId, req);
+    if (!rec) return { ok: false, error: 'Too many passkey ceremonies are standing open. Please finish one or wait a few minutes.' };
+    saveData();
+    return {
+      ok: true,
+      challengeId: rec.id,
+      publicKey: {
+        challenge: rec.challenge,
+        rp: { id: WEBAUTHN_RP_ID, name: WEBAUTHN_RP_NAME },
+        user: {
+          id: wa.b64urlEncode(Buffer.from(claimAccountId, 'utf8')),
+          name: 'administrator',
+          displayName: 'Administrator',
+        },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+        timeout: WEBAUTHN_CHALLENGE_TTL_MS,
+        attestation: 'none',
+        authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+        excludeCredentials: [],
+      },
+    };
+  },
+
+  claimfinish(body, req) {
+    if (DB.accounts.some((a) => a.role === 'administrator')) {
+      return { ok: false, error: 'The Administrator account already stands at this door.' };
+    }
+    const name = String(body.name || '').trim();
+    const email = String(body.email || '').trim().toLowerCase();
+    if (!name || !email) return { ok: false, error: 'Please fill in your name and email.' };
+    if (body.rightsAccepted !== true) {
+      return { ok: false, error: 'Account creation needs the rights agreement accepted — please read it and tick the box.' };
+    }
+    if (!SETUP_TOKEN || !timingEq(body.setupToken || '', SETUP_TOKEN)) {
+      return { ok: false, error: 'The Administrator account for this door has not been claimed yet. If you are the Administrator, enter the setup token from the door\u2019s runbook.' };
+    }
+    if (DB.accounts.some((a) => a.email === email)) return { ok: false, error: 'An account with that email already stands. Try signing in.' };
+    if (DB.accounts.some((a) => a.name.toLowerCase() === name.toLowerCase())) return { ok: false, error: 'That name is taken. Please choose another.' };
+    const fail = (error) => { saveData(); return { ok: false, error }; };
+    const rec = takeChallenge(String(body.challengeId || ''), 'claim');
+    if (!rec) return fail('That fingerprint ceremony has expired or was already used. Please capture your fingerprint again.');
+    const resp = body.response || {};
+    const cd = parseClientData(resp.clientDataJSON);
+    if (!clientDataOk(cd, 'webauthn.create', rec.challenge)) {
+      return fail('The passkey answer did not match this door. Please try again.');
+    }
+    let attObj = null;
+    try {
+      const decoded = wa.cborDecode(wa.b64urlDecode(String(resp.attestationObject || '')));
+      attObj = decoded.value;
+    } catch { attObj = null; }
+    if (!attObj || !(attObj instanceof Map) || attObj.get('fmt') !== 'none') {
+      return fail('That passkey could not be read. Please try again.');
+    }
+    const ad = wa.parseAuthenticatorData(attObj.get('authData'));
+    if (!authDataOk(ad) || !ad.flags.uv || !ad.flags.at || !ad.attestedCredentialData) {
+      return fail('That passkey could not be verified. Please try again.');
+    }
+    const credentialId = wa.b64urlEncode(ad.attestedCredentialData.credentialId);
+    if (DB.passkeys.some((p) => p.credentialId === credentialId)) {
+      return fail('That passkey already stands at this door.');
+    }
+    let jwk;
+    try { jwk = wa.coseToJwk(ad.attestedCredentialData.credentialPublicKey); }
+    catch { return fail('That passkey\u2019s key could not be read. Please try again.'); }
+    const acct = {
+      id: rec.accountId, name, email, passHash: 'passkey-only', role: 'administrator', authType: 'passkey',
+      createdAt: nowIso(), rightsAcceptedAt: nowIso(), termsVersion: TERMS_VERSION,
+    };
+    DB.accounts.push(acct);
+    const pk = {
+      id: uid(), accountId: acct.id, credentialId, publicKeyJwk: jwk,
+      signCount: ad.signCount,
+      label: 'Phone fingerprint',
+      createdAt: nowIso(), lastUsedAt: null,
+    };
+    DB.passkeys.push(pk);
+    saveData();
+    const token = openSession(acct, req);
+    return { ok: true, token, account: publicAccount(acct) };
+  },
+
   passkeyregisterstart(body, req) {
     const ctx = requireSession(req);
     if (!ctx) return { ok: false, error: 'Your session has expired. Please sign in again.' };
@@ -894,20 +992,29 @@ const PAGE = `<!DOCTYPE html>
   <div id="gate">
     <div class="panel">
       <h2 style="margin-top:0">Sign In</h2>
+      <p class="small" style="margin:0 0 10px">Two keys for two doors. The Administrator gets in with his fingerprint. Members get in with their username and password.</p>
       <button class="hero" id="btnPasskeySignIn">Sign In with a Passkey</button>
-      <p class="small" style="text-align:center;margin:10px 0 0">One touch of your fingerprint or face — no name, no password to type. The Administrator signs in this way, and only this way.</p>
-      <div class="divider"><span>Or with your password</span></div>
-      <label for="siId">Email or name</label>
-      <input type="text" id="siId" autocomplete="username">
-      <label for="siPw">Password</label>
-      <input type="password" id="siPw" autocomplete="current-password">
-      <div class="check"><input type="checkbox" id="siShow"><label for="siShow" style="margin:0;text-transform:none;letter-spacing:0;font-size:14px;color:var(--soft);font-family:var(--serif)">Show password</label></div>
-      <div class="row" style="margin-top:16px"><button class="plain" id="btnSignIn">Sign In</button></div>
+      <p class="small" style="text-align:center;margin:10px 0 0">One touch of your fingerprint or face — no name, no password to type. The Administrator signs in this way, and only this way. There is no password for his door, and there never will be.</p>
+      <div id="memberSignIn" style="border-top:1px solid var(--edge2);margin-top:18px;padding-top:6px">
+        <h3>Members — Sign In with Your Username and Password</h3>
+        <label for="miUser">Username — your name, your email, or the part of your email before the @</label>
+        <input type="text" id="miUser" autocomplete="username">
+        <label for="miPw">Password</label>
+        <input type="password" id="miPw" autocomplete="current-password">
+        <div class="check"><input type="checkbox" id="miShow"><label for="miShow" style="margin:0;text-transform:none;letter-spacing:0;font-size:14px;color:var(--soft);font-family:var(--serif)">Show password</label></div>
+        <div class="row" style="margin-top:12px"><button id="btnMemberSignIn" type="button">Sign In</button></div>
+        <p class="small" style="margin:10px 0 0">Members: your username and password are your key. If you have laid down a passkey on your account, the passkey button above opens your door too.</p>
+      </div>
     </div>
 
     <div class="panel">
       <h2 style="margin-top:0">Create Your Account</h2>
       <p id="firstNote" class="small hidden">The first account created at this door becomes the Administrator account and needs the setup token from the door's runbook.</p>
+      <div id="claimBlock" class="hidden">
+        <p class="small">Administrator — this account is built on your fingerprint, and the fingerprint comes first. Tap the button and touch the sensor when your phone asks, perhaps twice. Your fingerprint is captured first, and it becomes the lock itself. Then your name, your email, the setup token, and the rights box — and you are in.</p>
+        <div class="row"><button class="hero" id="btnClaimCapture" type="button">Capture My Fingerprint</button></div>
+        <p class="small" id="claimStatus" style="text-align:center;margin:10px 0 0"></p>
+      </div>
       <label for="caName">Your name</label>
       <input type="text" id="caName" autocomplete="name">
       <label for="caEmail">Email</label>
@@ -917,7 +1024,7 @@ const PAGE = `<!DOCTYPE html>
       <input type="password" id="caPw" autocomplete="new-password">
       <div class="check"><input type="checkbox" id="caShow"><label for="caShow" style="margin:0;text-transform:none;letter-spacing:0;font-size:14px;color:var(--soft);font-family:var(--serif)">Show password</label></div>
       </div>
-      <p id="caClaimNote" class="small hidden">The Administrator's key is his fingerprint — this account takes no password. Build the account, and the very next step of the building lays your fingerprint down as its only key.</p>
+      <p id="caClaimNote" class="small hidden">The Administrator's key is his fingerprint, captured at the top of this panel — this account takes no password, and it never will. There is no password box because there is no password.</p>
       <div id="setupRow" class="hidden">
         <label for="caSetup">Setup token (Administrator only)</label>
         <input type="text" id="caSetup">
@@ -931,18 +1038,6 @@ const PAGE = `<!DOCTYPE html>
       <div class="row"><button id="btnCreate">Create Account &amp; Sign the Agreement</button></div>
     </div>
 
-    <div class="panel">
-      <h2 style="margin-top:0">The Price Sheet</h2>
-      <div class="scrollx"><table class="price">
-        <tr><td><strong style="color:var(--gold-pale)">Volume One — the Book</strong><br><span class="small">Buy it once and it is yours to download and keep — the PDF and the audiobook.</span></td><td>$10 &middot; $10.29 total</td></tr>
-        <tr><td><strong style="color:var(--gold-pale)">The Audiobook</strong><br><span class="small">Volume One, narrated, on its own.</span></td><td>$10</td></tr>
-        <tr><td><strong style="color:var(--gold-pale)">Player</strong><br><span class="small">The game, the lore book, the rule books, and the music — everything except the novels, which stand apart.</span></td><td>$10 / month</td></tr>
-        <tr><td><strong style="color:var(--gold-pale)">Game Master</strong><br><span class="small">Everything at Player level, and build your own game.</span></td><td>$15 / month</td></tr>
-        <tr><td><strong style="color:var(--gold-pale)">Volume Two</strong></td><td>To be announced</td></tr>
-      </table></div>
-      <p class="small">A Player Lifetime pass, the Forge&rsquo;s gift, includes the book as well; the monthly Player subscription does not — Book One stands apart at $10, bought on its own.</p>
-      <p><strong style="color:var(--gold-pale)">To buy:</strong> send the total to <span class="code">$DrextonForge</span> on Cash App, and put your account name and what you are buying in the payment note. Your access is switched on as soon as your payment is verified. Totals include taxes and fees.</p>
-    </div>
   </div>
 
   <!-- Signed-in home -->
@@ -1052,6 +1147,8 @@ var RIGHTS_TEXT = [
 document.getElementById('rightsText').innerHTML = RIGHTS_TEXT.map(function(p){return '<p>'+p+'</p>'}).join('');
 
 var token = localStorage.getItem('df_token') || '';
+var claimMode = false;
+var claimCred = null;
 var me = null;
 
 function msg(text, isErr){
@@ -1093,10 +1190,12 @@ function showGate(){
   document.getElementById('navSignOut').classList.add('hidden');
   call('getgatestate').then(function(g){
     if (g && g.ok && !g.hasAccounts){
+      claimMode = true;
       document.getElementById('firstNote').classList.remove('hidden');
       document.getElementById('setupRow').classList.remove('hidden');
       document.getElementById('caPwWrap').classList.add('hidden');
       document.getElementById('caClaimNote').classList.remove('hidden');
+      document.getElementById('claimBlock').classList.remove('hidden');
     }
   });
 }
@@ -1227,20 +1326,8 @@ function genCode(body){
   });
 }
 
-document.getElementById('siShow').addEventListener('change', function(){
-  document.getElementById('siPw').type = this.checked ? 'text' : 'password';
-});
 document.getElementById('caShow').addEventListener('change', function(){
   document.getElementById('caPw').type = this.checked ? 'text' : 'password';
-});
-document.getElementById('btnSignIn').addEventListener('click', function(){
-  withBusy(this, call('signin', {identifier: document.getElementById('siId').value, password: document.getElementById('siPw').value})
-    .then(function(r){
-      if (!r.ok){ msg(r.error, true); return; }
-      token = r.token; localStorage.setItem('df_token', token);
-      msg('Signed in. Welcome to the Forge.');
-      showHome();
-    }));
 });
 // Joe's door: one touch. This handler reads no name and no password — the
 // passkey itself says whose door it opens.
@@ -1276,6 +1363,27 @@ document.getElementById('btnPasskeySignIn').addEventListener('click', function()
     }).catch(function(){ done(); msg('The passkey sign-in was cancelled.', true); });
   }).catch(function(){ done(); msg('The door stumbled. Please try again.', true); });
 });
+document.getElementById('miShow').addEventListener('change', function(){
+  document.getElementById('miPw').type = this.checked ? 'text' : 'password';
+});
+// The members' road (Joe, 2026-12-20 ~18:11 — rebuild #3): sign in,
+// sign out is the number-one priority. A member gets in with a username
+// — her name, her email, or the part of her email before the @ — and
+// her password, on the server's own password road. That road refuses
+// the Administrator by law; his door above opens by fingerprint alone.
+// Sign-out stands in the signed-in home, as it always has.
+document.getElementById('btnMemberSignIn').addEventListener('click', function(){
+  var identifier = document.getElementById('miUser').value;
+  var password = document.getElementById('miPw').value;
+  if (!identifier.trim() || !password){ msg('Please fill in your username and your password.', true); return; }
+  withBusy(this, call('signin', { identifier: identifier, password: password }).then(function(r){
+    if (!r.ok){ msg(r.error, true); return; }
+    token = r.token; localStorage.setItem('df_token', token);
+    document.getElementById('miPw').value = '';
+    msg('Signed in. Welcome to the Forge.');
+    showHome();
+  }));
+});
 document.getElementById('btnAddPasskey').addEventListener('click', function(){
   if (!window.PublicKeyCredential){ msg('This device does not offer passkeys.', true); return; }
   var btn = this;
@@ -1306,7 +1414,57 @@ document.getElementById('btnAddPasskey').addEventListener('click', function(){
     }).catch(function(){ done(); msg('Adding the passkey was cancelled.', true); });
   }).catch(function(){ done(); msg('The door stumbled. Please try again.', true); });
 });
+document.getElementById('btnClaimCapture').addEventListener('click', function(){
+  if (!window.PublicKeyCredential){ msg('This device does not offer passkeys.', true); return; }
+  var btn = this;
+  btn.disabled = true;
+  var done = function(){ btn.disabled = false; };
+  call('claimstart', {}).then(function(st){
+    if (!st.ok){ done(); msg(st.error, true); return; }
+    var pk = Object.assign({}, st.publicKey);
+    pk.challenge = b64d(st.publicKey.challenge);
+    pk.user = Object.assign({}, st.publicKey.user, { id: b64d(st.publicKey.user.id) });
+    pk.excludeCredentials = (st.publicKey.excludeCredentials || []).map(function(c){ return { type: 'public-key', id: b64d(c.id) }; });
+    navigator.credentials.create({ publicKey: pk }).then(function(cred){
+      claimCred = {
+        challengeId: st.challengeId,
+        id: cred.id, rawId: b64e(cred.rawId), type: cred.type,
+        response: {
+          clientDataJSON: b64e(cred.response.clientDataJSON),
+          attestationObject: b64e(cred.response.attestationObject)
+        }
+      };
+      done();
+      document.getElementById('claimStatus').textContent = 'Your fingerprint is captured — it is your lock now. Fill in your name and email, paste the setup token, tick the rights box, and tap the button below. Boom: you are in.';
+      msg('Your fingerprint is captured. Now the name, the token, and the rights box.');
+    }).catch(function(){ done(); msg('Capturing the fingerprint was cancelled. Tap the button to try again.', true); });
+  }).catch(function(){ done(); msg('The door stumbled. Please try again.', true); });
+});
 document.getElementById('btnCreate').addEventListener('click', function(){
+  var name = document.getElementById('caName').value;
+  var email = document.getElementById('caEmail').value;
+  var rightsAccepted = document.getElementById('caRights').checked;
+  var setupToken = document.getElementById('caSetup').value;
+  if (claimMode){
+    if (!claimCred){
+      msg('First, capture your fingerprint — tap "Capture My Fingerprint" at the top of this panel.', true);
+      var capBtn = document.getElementById('btnClaimCapture');
+      if (capBtn && capBtn.scrollIntoView) capBtn.scrollIntoView({ block: 'center' });
+      return;
+    }
+    withBusy(this, call('claimfinish', {
+      challengeId: claimCred.challengeId, id: claimCred.id, rawId: claimCred.rawId, type: claimCred.type,
+      response: claimCred.response,
+      name: name, email: email, rightsAccepted: rightsAccepted, setupToken: setupToken
+    }).then(function(r){
+      if (!r.ok){ msg(r.error, true); return; }
+      token = r.token; localStorage.setItem('df_token', token);
+      claimCred = null;
+      msg('Boom — you are in, Administrator. Your fingerprint is the lock of this door, and it is the only key.');
+      showHome();
+    }));
+    return;
+  }
   withBusy(this, call('createaccount', {
     name: document.getElementById('caName').value,
     email: document.getElementById('caEmail').value,
