@@ -1,0 +1,6 @@
+# The living database never lives in the repo. It is seeded onto the
+# service's persistent disk at first boot via the INITIAL_DATA_B64
+# environment variable and lives on the disk from then on.
+data.json
+test-data.json
+node_modules/
