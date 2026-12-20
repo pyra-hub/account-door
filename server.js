@@ -356,7 +356,13 @@ const api = {
       a.email.split('@')[0] === identifier);
     // Door law (Joe, 2026-12-20): the Administrator's door opens by his
     // fingerprint alone. A password never opens it — not even the right one.
-    if (acct && acct.role === 'administrator') {
+    // Bootstrap exception (Joe, 2026-12-20 ~14:03, his own request — "sign
+    // me in directly on Chrome"): while the Administrator has NO passkey
+    // yet, his claim password may open the door so the fingerprint can be
+    // registered from a browser whose passkeys work. The exception seals
+    // itself: registering the passkey burns the password (passHash becomes
+    // 'passkey-only'), so this road exists exactly once and never reopens.
+    if (acct && acct.role === 'administrator' && passkeysOf(acct.id).length > 0) {
       noteAttempt(key);
       return { ok: false, error: 'The Administrator signs in with his fingerprint passkey. Passwords do not open that door.' };
     }
