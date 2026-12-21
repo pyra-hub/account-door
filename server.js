@@ -35,6 +35,9 @@ const PORT = process.env.PORT || 8080;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
 const SETUP_TOKEN = process.env.SETUP_TOKEN || '';
 const TERMS_VERSION = 'rights-v1-2026-12-17';
+const FRONT_DOOR_URL = 'https://muse.ai/s/drexton-forge-front-door-2-xvf6xwqqxorsxnh/mUhtpqeJqJWgdlmravoJNfoqS7vj0vIjiWxyEhYayCQ';
+const MUSIC_ROOM_URL = 'https://muse.ai/s/the-music-room-the-world-of-candomire-xmj70jekxaajs/iQ4CuNbWUmKh3TbvPue2CENCRh-8ZlbCTS4qRznNGMs';
+const STUDIOS_URL = 'https://muse.ai/s/the-studios-of-candomire-zf6xexv18xpnxoxz/-eg6Bx8kMg-dTi-iTJMw6qxVSbKmQiSevXs9lJB6wcc';
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
 
 /* Passkeys (WebAuthn). The relying party is the door's own subdomain;
@@ -169,7 +172,7 @@ function hasGrant(acct, grant) {
 }
 function ackOf(accountId) { return DB.acknowledgments.find((a) => a.accountId === accountId) || null; }
 
-function ledgerPush(acct, event, req, sessionId, durationSec) {
+function ledgerPush(acct, event, req, sessionId, durationSec, note) {
   DB.ledger.push({
     id: uid(),
     accountId: acct ? acct.id : null,
@@ -182,6 +185,7 @@ function ledgerPush(acct, event, req, sessionId, durationSec) {
     where: 'Account Door — account.drextonforgewritingandinventionllc.com',
     sessionId: sessionId || null,
     durationSec: (typeof durationSec === 'number') ? durationSec : null,
+    note: note || null,
   });
 }
 
@@ -300,6 +304,54 @@ function findAccount(identifier) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Coupons (Joe's coupon law; rebuild #7, 2026-12-21). One resolution  */
+/* road serves both doors a coupon can enter by: the coupon field on   */
+/* the create-account page (at creation — the ONLY coupon field on     */
+/* any page of this house) and the redeemgiftcode action itself.       */
+/* resolveCoupon finds the gift — a standing FORGE record first, else  */
+/* a name coupon materialized from its pending entry — and judges it   */
+/* WITHOUT consuming it; applyCoupon does the consuming, so a refused  */
+/* creation never burns a gift.                                        */
+/* ------------------------------------------------------------------ */
+
+function resolveCoupon(raw) {
+  const input = normGiftCode(raw);
+  if (!input) return { rec: null };
+  let rec = DB.giftCodes.find((c) => normGiftCode(c.code) === input) || null;
+  if (!rec) {
+    // Joe's coupon law (2026-12-10, reaffirmed 2026-12-20): for Geneva
+    // and Brett the coupon IS their own full name, bound to their
+    // standing pending gift entries. The first use writes the gift's
+    // record — so the Administrator's list shows it, the pending entry
+    // stands fulfilled, and no second use of the name can ever stand.
+    const p = DB.pendingRecipients.find((x) => !x.fulfilledCodeId && x.couponName && normGiftCode(x.couponName) === input);
+    if (p && GIFTABLE_GRANTS.includes(p.suggestedGrant)) {
+      rec = {
+        id: uid(), code: p.couponName, personName: p.couponName, grant: p.suggestedGrant, status: 'unredeemed',
+        createdAt: nowIso(), createdBy: 'Joe (coupon law — the name is the code)', redeemedBy: null, redeemedAt: null,
+        revokedAt: null, pendingId: p.id, kind: 'name',
+      };
+      DB.giftCodes.push(rec);
+      p.fulfilledCodeId = rec.id;
+    }
+  }
+  if (!rec) return { error: 'That coupon code doesn\u2019t match any gift. Please check it and try again.' };
+  if (!GIFTABLE_GRANTS.includes(rec.grant)) {
+    return { error: 'That gift cannot be used — gift codes never carry Game Master or the Administrator suite.' };
+  }
+  if (rec.status === 'revoked') return { error: 'That gift was withdrawn. Please ask the Forge about it.' };
+  if (rec.status === 'redeemed') return { error: 'That gift code has already been used.' };
+  return { rec };
+}
+
+function applyCoupon(acct, rec) {
+  rec.status = 'redeemed'; rec.redeemedBy = acct.id; rec.redeemedAt = nowIso();
+  const ent = { id: uid(), accountId: acct.id, grant: rec.grant, sourceCodeId: rec.id, grantedAt: nowIso() };
+  DB.entitlements.push(ent);
+  return ent;
+}
+
+/* ------------------------------------------------------------------ */
 /* API actions (names mirror the artifact's published actions)         */
 /* ------------------------------------------------------------------ */
 
@@ -317,43 +369,53 @@ const api = {
     const name = String(body.name || '').trim();
     const email = String(body.email || '').trim().toLowerCase();
     const password = String(body.password || '');
-    // The Administrator claim is judged first: his account takes NO
-    // password at all (Joe, 2026-12-20 ~14:46 — username, then fingerprint).
-    const claiming = !DB.accounts.some((a) => a.role === 'administrator');
+    // Rebuild #7 (Joe, 2026-12-21 ~10:41): account creation is NEVER the
+    // Administrator claim — not before the claim, not with the setup
+    // token, not ever. This road builds plain member accounts only; the
+    // setup token is not even read here. The Administrator is born in
+    // the fingerprint claim ceremony (claimstart/claimfinish) alone, so
+    // no visitor or member can ever reach the Administrator setup by
+    // creating an account.
     if (!name || !email) return { ok: false, error: 'Please fill in your name and email.' };
-    if (!claiming) {
-      if (!password) return { ok: false, error: 'Please fill in your name, email, and a password.' };
-      if (password.length < 8) return { ok: false, error: 'Please choose a password of at least 8 characters.' };
-    }
+    if (!password) return { ok: false, error: 'Please fill in your name, email, and a password.' };
+    if (password.length < 8) return { ok: false, error: 'Please choose a password of at least 8 characters.' };
     if (body.rightsAccepted !== true) {
       return { ok: false, error: 'Account creation needs the rights agreement accepted — please read it and tick the box.' };
     }
     if (DB.accounts.some((a) => a.email === email)) return { ok: false, error: 'An account with that email already stands. Try signing in.' };
     if (DB.accounts.some((a) => a.name.toLowerCase() === name.toLowerCase())) return { ok: false, error: 'That name is taken. Please choose another.' };
-
-    let role = 'member';
-    if (claiming) {
-      // The first member account is the Administrator's — it must be claimed
-      // with the one-time setup token so no stranger can take the door.
-      if (!SETUP_TOKEN || !timingEq(body.setupToken || '', SETUP_TOKEN)) {
-        return { ok: false, error: 'The Administrator account for this door has not been claimed yet. If you are the Administrator, enter the setup token from the door\u2019s runbook.' };
-      }
-      role = 'administrator';
+    // The coupon (Joe, 2026-12-21 ~10:45): the coupon field on the
+    // create-account page is the one place a coupon is entered in this
+    // house, and it is judged BEFORE the account stands — a bad coupon
+    // refuses the creation in plain words and leaves no account and no
+    // half-used gift behind it. Creation itself is the signing act (the
+    // rights agreement is ticked on the same page), so the coupon lands
+    // with the account: a name coupon typed here — Geneva's is her own
+    // full name — puts Player Lifetime on the new account at once.
+    let couponRec = null;
+    if (String(body.couponCode || '').trim()) {
+      const resolved = resolveCoupon(body.couponCode);
+      if (resolved.error) return { ok: false, error: resolved.error };
+      couponRec = resolved.rec;
     }
     const acct = {
       id: uid(), name, email,
-      // A claimed Administrator account is born holding a hash of a secret
-      // nobody knows — there is no password to type, lose, or steal. The
-      // fingerprint laid down in the claim sitting is the only key; the
-      // moment it lands, passkeyregisterfinish burns even this placeholder.
-      passHash: role === 'administrator' ? hashSecret(crypto.randomBytes(32).toString('hex')) : hashSecret(password),
-      role, authType: 'password',
+      passHash: hashSecret(password),
+      role: 'member', authType: 'password',
       createdAt: nowIso(), rightsAcceptedAt: nowIso(), termsVersion: TERMS_VERSION,
     };
     DB.accounts.push(acct);
+    let ent = null;
+    if (couponRec) ent = applyCoupon(acct, couponRec);
     saveData();
     const token = openSession(acct, req);
-    return { ok: true, token, account: publicAccount(acct) };
+    const out = { ok: true, token, account: publicAccount(acct) };
+    if (ent) {
+      out.grant = ent.grant;
+      out.entitlement = ent;
+      out.message = `Your account stands, and your coupon is applied: ${GRANT_LABEL[ent.grant]}. Welcome to the Forge.`;
+    }
+    return out;
   },
 
   signin(body, req) {
@@ -405,11 +467,14 @@ const api = {
       acknowledgment: ackOf(acct.id),
       entitlements: entitlementsOf(acct.id),
       passkeys: passkeysOf(acct.id).map(publicPasskey),
-      hasBook: hasGrant(acct, 'BOOK'),
-      hasPlayer: hasGrant(acct, 'PLAYER_LIFETIME'),
+      hasBook: isAdmin(acct) || hasGrant(acct, 'BOOK'),
+      hasPlayer: isAdmin(acct) || hasGrant(acct, 'PLAYER_LIFETIME'),
       hasGameMaster: hasGrant(acct, 'GAME_MASTER'),
-      bookReaderUrl: hasGrant(acct, 'BOOK') ? DB.settings.bookReaderUrl : '',
-      gameUrl: hasGrant(acct, 'PLAYER_LIFETIME') ? DB.settings.gameUrl : '',
+      bookReaderUrl: (isAdmin(acct) || hasGrant(acct, 'BOOK')) ? DB.settings.bookReaderUrl : '',
+      gameUrl: (isAdmin(acct) || hasGrant(acct, 'PLAYER_LIFETIME')) ? DB.settings.gameUrl : '',
+      frontDoorUrl: FRONT_DOOR_URL,
+      musicRoomUrl: MUSIC_ROOM_URL,
+      studiosUrl: STUDIOS_URL,
     };
     if (isAdmin(acct)) {
       out.members = DB.accounts.map((a) => ({
@@ -478,46 +543,62 @@ const api = {
   },
 
   redeemgiftcode(body, req) {
+    // The redeem road stands for Scarlet's tooling and the later
+    // products coupon page; since rebuild #7 no page of this house
+    // carries a coupon box outside the create-account page (Joe,
+    // 2026-12-21 ~10:45). Its law is unchanged: a live session, the
+    // acknowledgment signed first, and a code is never consumed by an
+    // account that already holds its grant.
     const ctx = requireSession(req);
     if (!ctx) return { ok: false, error: 'Your session has expired. Please sign in again.' };
     if (!ackOf(ctx.acct.id)) {
       return { ok: false, error: 'Please sign the work-in-progress acknowledgment first — the same step as buying — then enter your gift code.' };
     }
-    const input = normGiftCode(body.code);
-    let rec = input ? DB.giftCodes.find((c) => normGiftCode(c.code) === input) : null;
-    if (!rec && input) {
-      // Joe's coupon law (2026-12-10, reaffirmed 2026-12-20): for Geneva
-      // and Brett the coupon IS their own full name, bound to their
-      // standing pending gift entries. The first redemption writes the
-      // gift's record — so the Administrator's list shows it, the
-      // pending entry stands fulfilled, and no second redemption of the
-      // name can ever stand.
-      const p = DB.pendingRecipients.find((x) => !x.fulfilledCodeId && x.couponName && normGiftCode(x.couponName) === input);
-      if (p && GIFTABLE_GRANTS.includes(p.suggestedGrant)) {
-        rec = {
-          id: uid(), code: p.couponName, personName: p.couponName, grant: p.suggestedGrant, status: 'unredeemed',
-          createdAt: nowIso(), createdBy: 'Joe (coupon law — the name is the code)', redeemedBy: null, redeemedAt: null,
-          revokedAt: null, pendingId: p.id, kind: 'name',
-        };
-        DB.giftCodes.push(rec);
-        p.fulfilledCodeId = rec.id;
-        saveData();
-      }
-    }
+    const resolved = resolveCoupon(body.code);
+    if (resolved.error) { saveData(); return { ok: false, error: resolved.error }; }
+    const rec = resolved.rec;
     if (!rec) return { ok: false, error: 'That code doesn\u2019t match any gift. Please check it and try again.' };
-    if (!GIFTABLE_GRANTS.includes(rec.grant)) {
-      return { ok: false, error: 'That gift cannot be redeemed — gift codes never carry Game Master or the Administrator suite.' };
-    }
-    if (rec.status === 'revoked') return { ok: false, error: 'That gift was withdrawn. Please ask the Forge about it.' };
-    if (rec.status === 'redeemed') return { ok: false, error: 'That gift code has already been used.' };
     if (hasGrant(ctx.acct, rec.grant)) {
+      saveData();
       return { ok: false, error: `You already have ${GRANT_LABEL[rec.grant]}. This code has NOT been used — please give it to someone else.`, notConsumed: true };
     }
-    rec.status = 'redeemed'; rec.redeemedBy = ctx.acct.id; rec.redeemedAt = nowIso();
-    const ent = { id: uid(), accountId: ctx.acct.id, grant: rec.grant, sourceCodeId: rec.id, grantedAt: nowIso() };
-    DB.entitlements.push(ent);
+    const ent = applyCoupon(ctx.acct, rec);
     saveData();
     return { ok: true, entitlement: ent, grant: rec.grant, message: `The gift is yours: ${GRANT_LABEL[rec.grant]}.` };
+  },
+
+  /* Rebuild #7 (Joe, 2026-12-21 ~10:44): the direct grant. Joe wants
+   * Geneva to simply sign in and find the lifetime ALREADY on her
+   * account — no coupon step for her at all — and until now no road
+   * could write an entitlement except the holder redeeming a code
+   * herself. This action is that road, and it is narrow: an
+   * Administrator session only (Joe's own or Scarlet's key), a named
+   * member account, the Book or Player Lifetime only — never Game
+   * Master, never the Administrator suite — and every grant is
+   * written into the sign-in ledger under the granting Administrator's
+   * name, recorded as granted under Joe's order. */
+  admingrant(body, req) {
+    const ctx = requireSession(req);
+    if (!ctx || !isAdmin(ctx.acct)) return { ok: false, error: 'Only the Administrator can grant standing directly.' };
+    const target = accountById(String(body.accountId || ''));
+    if (!target) return { ok: false, error: 'That account was not found.' };
+    const grant = String(body.grant || '');
+    if (!GRANTS.includes(grant)) return { ok: false, error: 'Please choose what the grant gives.' };
+    if (!GIFTABLE_GRANTS.includes(grant)) {
+      return { ok: false, error: 'A direct grant carries the Book or a Player Lifetime only — never Game Master, never the Administrator suite.' };
+    }
+    if (hasGrant(target, grant)) {
+      return { ok: false, error: `${target.name} already has ${GRANT_LABEL[grant]}.`, already: true };
+    }
+    const ent = {
+      id: uid(), accountId: target.id, grant, sourceCodeId: null,
+      grantedAt: nowIso(), grantedBy: ctx.acct.id, via: 'admingrant',
+    };
+    DB.entitlements.push(ent);
+    ledgerPush(target, 'grant', req, null, null,
+      `${grant} granted directly by ${ctx.acct.name} (Administrator), under Joe\u2019s order (2026-12-21).`);
+    saveData();
+    return { ok: true, entitlement: ent, grant, account: publicAccount(target) };
   },
 
   resetpassword(body, req) {
@@ -845,7 +926,20 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    return res.end(PAGE);
+    return res.end(PAGE_FRONT);
+  }
+  // Rebuild #7 (Joe, 2026-12-21 ~10:41–10:45): account creation lives on
+  // its own page, reached by the Create an Account button on the front
+  // page — and the Administrator's claim lives on its own unlinked page,
+  // so no visitor or member ever meets the Administrator setup on a
+  // public road.
+  if (req.method === 'GET' && url.pathname === '/create') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(PAGE_CREATE);
+  }
+  if (req.method === 'GET' && url.pathname === '/claim') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(PAGE_CLAIM);
   }
   if (req.method === 'GET' && url.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -859,15 +953,7 @@ const server = http.createServer(async (req, res) => {
 /* The page — the house black-and-gold system (Front Door reference)   */
 /* ------------------------------------------------------------------ */
 
-const PAGE = `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#0a0906">
-<meta name="description" content="The Account Door of Drexton Forge Writing and Invention LLC — sign in to the World of Candomire.">
-<title>Drexton Forge — Account Door</title>
-<style>
+const DOOR_CSS = `
   :root{
     --ink:#0a0906; --coal:#12100b; --panel:#171410; --panel2:#201b12;
     --edge:#3a3222; --edge2:#2a2517;
@@ -897,6 +983,12 @@ const PAGE = `<!DOCTYPE html>
   .nav{display:flex;gap:18px;align-items:center;font-family:var(--ui);font-size:12px;letter-spacing:.12em;text-transform:uppercase}
   .nav a{color:var(--gold);text-decoration:none}
   .nav a:hover{color:var(--gold-pale);text-decoration:underline}
+  .nav a.home-btn{border:1px solid var(--gold-deep);border-radius:8px;padding:7px 12px;color:var(--gold-bright);background:rgba(217,164,65,.10)}
+  .nav a.home-btn:hover{color:var(--gold-pale);text-decoration:none;background:rgba(217,164,65,.18)}
+  a.btnlink{display:inline-block;cursor:pointer;border:1px solid var(--gold-deep);border-radius:8px;padding:11px 18px;
+    font-family:var(--ui);letter-spacing:.1em;text-transform:uppercase;font-size:13px;color:#171106;text-decoration:none;
+    background:linear-gradient(180deg,var(--gold-bright),var(--gold))}
+  a.btnlink:hover{filter:brightness(1.07);color:#171106}
   .wrap{max-width:880px;margin:0 auto;padding:28px 18px 60px}
   h1{font-weight:normal;color:var(--gold-pale);font-size:30px;letter-spacing:.01em;margin:.2em 0 .1em}
   h2{font-weight:normal;color:var(--gold-bright);font-size:21px;margin:1.2em 0 .5em;padding-bottom:8px;border-bottom:1px solid var(--edge2)}
@@ -969,7 +1061,17 @@ const PAGE = `<!DOCTYPE html>
     html{scroll-behavior:auto}
     *{transition:none !important}
   }
-</style>
+`;
+
+const PAGE_FRONT = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0a0906">
+<meta name="description" content="The Account Door of Drexton Forge Writing and Invention LLC — sign in to the World of Candomire.">
+<title>Drexton Forge — Account Door</title>
+<style>${DOOR_CSS}</style>
 </head>
 <body>
 <div class="topbar">
@@ -978,6 +1080,7 @@ const PAGE = `<!DOCTYPE html>
     <a href="https://muse.ai/s/drexton-forge-front-door-2-xvf6xwqqxorsxnh/mUhtpqeJqJWgdlmravoJNfoqS7vj0vIjiWxyEhYayCQ">Front Door</a>
     <a href="https://muse.ai/s/the-music-room-the-world-of-candomire-xmj70jekxaajs/iQ4CuNbWUmKh3TbvPue2CENCRh-8ZlbCTS4qRznNGMs">The Music Room</a>
     <a href="https://muse.ai/s/the-studios-of-candomire-zf6xexv18xpnxoxz/-eg6Bx8kMg-dTi-iTJMw6qxVSbKmQiSevXs9lJB6wcc">The Studios</a>
+    <a class="keep hidden home-btn" href="https://muse.ai/s/drexton-forge-front-door-2-xvf6xwqqxorsxnh/mUhtpqeJqJWgdlmravoJNfoqS7vj0vIjiWxyEhYayCQ" id="navHome">Home — Front Door</a>
     <a class="keep hidden" href="#" id="navSignOut">Sign Out</a>
   </div>
 </div>
@@ -1008,34 +1111,9 @@ const PAGE = `<!DOCTYPE html>
     </div>
 
     <div class="panel">
-      <h2 style="margin-top:0">Create Your Account</h2>
-      <p id="firstNote" class="small hidden">The first account created at this door becomes the Administrator account and needs the setup token from the door's runbook.</p>
-      <div id="claimBlock" class="hidden">
-        <p class="small">Administrator — this account is built on your fingerprint, and the fingerprint comes first. Tap the button and touch the sensor when your phone asks, perhaps twice. Your fingerprint is captured first, and it becomes the lock itself. Then your name, your email, the setup token, and the rights box — and you are in.</p>
-        <div class="row"><button class="hero" id="btnClaimCapture" type="button">Capture My Fingerprint</button></div>
-        <p class="small" id="claimStatus" style="text-align:center;margin:10px 0 0"></p>
-      </div>
-      <label for="caName">Your name</label>
-      <input type="text" id="caName" autocomplete="name">
-      <label for="caEmail">Email</label>
-      <input type="email" id="caEmail" autocomplete="email">
-      <div id="caPwWrap">
-      <label for="caPw">Password</label>
-      <input type="password" id="caPw" autocomplete="new-password">
-      <div class="check"><input type="checkbox" id="caShow"><label for="caShow" style="margin:0;text-transform:none;letter-spacing:0;font-size:14px;color:var(--soft);font-family:var(--serif)">Show password</label></div>
-      </div>
-      <p id="caClaimNote" class="small hidden">The Administrator's key is his fingerprint, captured at the top of this panel — this account takes no password, and it never will. There is no password box because there is no password.</p>
-      <div id="setupRow" class="hidden">
-        <label for="caSetup">Setup token (Administrator only)</label>
-        <input type="text" id="caSetup">
-      </div>
-      <h3>The Rights Agreement</h3>
-      <div class="agreement" id="rightsText"></div>
-      <div class="check">
-        <input type="checkbox" id="caRights">
-        <label for="caRights" style="margin:0;text-transform:none;letter-spacing:0;font-size:14px;color:var(--soft);font-family:var(--serif)">I have read the Rights Agreement and I sign it by creating my account.</label>
-      </div>
-      <div class="row"><button id="btnCreate">Create Account &amp; Sign the Agreement</button></div>
+      <h2 style="margin-top:0">New to the Forge?</h2>
+      <p>Make your account on its own page — your name, your email, your password, and the Rights Agreement. If the Forge gave you a coupon, you will enter it there: the create-account page is the one place in this house where a coupon is entered.</p>
+      <div class="row"><a class="btnlink hero" id="btnCreateAccount" href="/create">Create an Account</a></div>
     </div>
 
   </div>
@@ -1059,7 +1137,7 @@ const PAGE = `<!DOCTYPE html>
 
     <div class="panel" id="ackPanel">
       <h2 style="margin-top:0">A Work in Progress — Your Acknowledgment</h2>
-      <p>Candomire is a work in progress — an ongoing, updating story and world. Chapters, places, and people grow and change as the work continues. Signing below acknowledges that you understand the world you are entering is still being built. Signing is the same step as buying, and it comes before gift codes can be redeemed.</p>
+      <p>Candomire is a work in progress — an ongoing, updating story and world. Chapters, places, and people grow and change as the work continues. Signing below acknowledges that you understand the world you are entering is still being built. Signing is the same step as buying.</p>
       <div id="ackForm">
         <label for="ackName">Type your name as your signature</label>
         <input type="text" id="ackName">
@@ -1074,19 +1152,20 @@ const PAGE = `<!DOCTYPE html>
     </div>
 
     <div class="panel">
-      <h2 style="margin-top:0">Redeem a Gift Code</h2>
-      <label for="gcCode">Gift code</label>
-      <input type="text" id="gcCode" placeholder="FORGE-XXXX-XXXX-XXXX-XXXX — or your own full name, if the Forge gave you a name coupon">
-      <div class="row" style="margin-top:12px"><button id="btnRedeem">Redeem</button></div>
-    </div>
-
-    <div class="panel">
       <h2 style="margin-top:0">Your Gifts</h2>
       <div id="gifts"></div>
     </div>
 
     <!-- Administrator suite -->
     <div id="admin" class="hidden">
+      <div class="panel" style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap">
+        <div>
+          <h2 style="margin:0;border-bottom:none;padding-bottom:0">Administrator</h2>
+          <p class="small" style="margin:4px 0 0">The deep rooms of the house — reached deliberately, never a landing. The road home stands beside you.</p>
+        </div>
+        <a class="btnlink" id="adminHome" href="https://muse.ai/s/drexton-forge-front-door-2-xvf6xwqqxorsxnh/mUhtpqeJqJWgdlmravoJNfoqS7vj0vIjiWxyEhYayCQ">Home — Front Door</a>
+      </div>
+
       <div class="panel">
         <h2 style="margin-top:0">Administrator — Gift Codes</h2>
         <label for="ngPerson">Gift for (person's name)</label>
@@ -1138,17 +1217,7 @@ const PAGE = `<!DOCTYPE html>
 </footer>
 
 <script>
-var RIGHTS_TEXT = [
-  "RIGHTS AGREEMENT — Drexton Forge Writing and Invention LLC (terms version rights-v1-2026-12-17).",
-  "By creating an account and signing this agreement, you grant Drexton Forge Writing and Invention LLC the right to use the characters and content you create in the World of Candomire — in the books, the game, and the Forge's other works, now and in the future.",
-  "This grant gives you no ownership of Drexton Forge Writing and Invention LLC, no share of the company, and no royalties. What you build here belongs to the world it was built in; the Forge may use it without further payment or permission.",
-  "Your account, your purchases, and your gifts remain yours as described on this page. The Forge may update these terms; the version you signed is kept with your account."
-];
-document.getElementById('rightsText').innerHTML = RIGHTS_TEXT.map(function(p){return '<p>'+p+'</p>'}).join('');
-
 var token = localStorage.getItem('df_token') || '';
-var claimMode = false;
-var claimCred = null;
 var me = null;
 
 function msg(text, isErr){
@@ -1185,23 +1254,20 @@ function esc(s){
 }
 
 function showGate(){
+  // Rebuild #7 (Joe, 2026-12-21): the gate is the front face and nothing
+  // else — sign-in, and the road to the create-account page. It never
+  // morphs into the Administrator setup, in any state of the door: the
+  // claim lives on its own unlinked page (/claim) and closes forever
+  // once the Administrator stands.
   document.getElementById('gate').classList.remove('hidden');
   document.getElementById('home').classList.add('hidden');
+  document.getElementById('navHome').classList.add('hidden');
   document.getElementById('navSignOut').classList.add('hidden');
-  call('getgatestate').then(function(g){
-    if (g && g.ok && !g.hasAccounts){
-      claimMode = true;
-      document.getElementById('firstNote').classList.remove('hidden');
-      document.getElementById('setupRow').classList.remove('hidden');
-      document.getElementById('caPwWrap').classList.add('hidden');
-      document.getElementById('caClaimNote').classList.remove('hidden');
-      document.getElementById('claimBlock').classList.remove('hidden');
-    }
-  });
 }
 function showHome(){
   document.getElementById('gate').classList.add('hidden');
   document.getElementById('home').classList.remove('hidden');
+  document.getElementById('navHome').classList.remove('hidden');
   document.getElementById('navSignOut').classList.remove('hidden');
   refresh();
 }
@@ -1209,6 +1275,13 @@ function refresh(){
   return call('getsession').then(function(s){
     if (!s.ok){ token=''; localStorage.removeItem('df_token'); showGate(); return; }
     me = s;
+    // The road home (Joe, 2026-12-21 ~09:06): both Home — Front Door
+    // controls — the sticky top bar's and the Administrator suite's
+    // header — carry the session's own Front Door address, so no
+    // signed-in page of this house is ever a dead end.
+    var homeUrl = s.frontDoorUrl || '#';
+    document.getElementById('navHome').setAttribute('href', homeUrl);
+    document.getElementById('adminHome').setAttribute('href', homeUrl);
     document.getElementById('helloLine').textContent = 'Welcome, ' + s.account.name;
     var roles = {administrator:'Administrator', 'administrator-scarlet':'Administrator — Scarlet', member:'Member'};
     document.getElementById('standingLine').textContent =
@@ -1236,12 +1309,15 @@ function refresh(){
     }
     // library
     var lib = [];
+    lib.push('<p><a href="' + esc(s.frontDoorUrl || '#') + '">The Front Door — the whole website</a><br><span class="small">Every room of Drexton Forge starts here.</span></p>');
+    lib.push('<p><a href="' + esc(s.musicRoomUrl || '#') + '">The Music Room — the songs</a><br><span class="small">The music of Candomire, plain audio.</span></p>');
+    lib.push('<p><a href="' + esc(s.studiosUrl || '#') + '">The Studios of Candomire</a><br><span class="small">Where the Forge makes its work — the rooms and the production board.</span></p>');
     lib.push('<p><a href="' + esc(s.bookReaderUrl || '#') + '">Hear the Prologue — Free</a><br><span class="small">The Prologue is free for every signed-in member.</span></p>');
     if (s.hasBook){
       lib.push('<p><a href="' + esc(s.bookReaderUrl) + '">Read Volume One — the whole book</a><br><span class="small">Your standing at the Forge opens the book.</span></p>');
       lib.push('<p><a href="' + esc(s.bookReaderUrl) + '">Listen to the Audiobook — Volume One</a><br><span class="small">Listen on the site anytime.</span></p>');
     } else {
-      lib.push('<p>The whole book opens with a Book gift code, a Player Lifetime pass, or a purchase — see the price sheet. If someone gave you a code, redeem it below.</p>');
+      lib.push('<p>The whole book opens with a Book gift code, a Player Lifetime pass, or a purchase — see the price sheet. A coupon from the Forge is entered when an account is created; if you already hold an account, ask the Forge and your standing will be applied for you.</p>');
     }
     if (s.hasPlayer){
       lib.push('<p><a href="' + esc(s.gameUrl) + '">Play — the Tabletop</a><br><span class="small">Your Player standing opens the game.</span></p>');
@@ -1326,9 +1402,6 @@ function genCode(body){
   });
 }
 
-document.getElementById('caShow').addEventListener('change', function(){
-  document.getElementById('caPw').type = this.checked ? 'text' : 'password';
-});
 // Joe's door: one touch. This handler reads no name and no password — the
 // passkey itself says whose door it opens.
 document.getElementById('btnPasskeySignIn').addEventListener('click', function(){
@@ -1358,7 +1431,7 @@ document.getElementById('btnPasskeySignIn').addEventListener('click', function()
         if (!r.ok){ msg(r.error, true); return; }
         token = r.token; localStorage.setItem('df_token', token);
         msg('Signed in. Welcome to the Forge.');
-        showHome();
+        goHome();
       });
     }).catch(function(){ done(); msg('The passkey sign-in was cancelled.', true); });
   }).catch(function(){ done(); msg('The door stumbled. Please try again.', true); });
@@ -1366,6 +1439,18 @@ document.getElementById('btnPasskeySignIn').addEventListener('click', function()
 document.getElementById('miShow').addEventListener('change', function(){
   document.getElementById('miPw').type = this.checked ? 'text' : 'password';
 });
+// Joe's door law (2026-12-20 ~22:22): every sign-in — a member's
+// password, a passkey touch, the Administrator's own fingerprint —
+// lands on the HOME PAGE (the Front Door), the one page that carries
+// the links to all the rooms. The door page itself stays standing for
+// the work that lives here alone: the Administrator's code page and
+// the account tools, reached deliberately, never as a landing.
+function goHome(){
+  call('getsession', {}).then(function(r){
+    if (r && r.ok && r.frontDoorUrl){ location.href = r.frontDoorUrl; return; }
+    showHome();
+  }).catch(function(){ showHome(); });
+}
 // The members' road (Joe, 2026-12-20 ~18:11 — rebuild #3): sign in,
 // sign out is the number-one priority. A member gets in with a username
 // — her name, her email, or the part of her email before the @ — and
@@ -1381,7 +1466,7 @@ document.getElementById('btnMemberSignIn').addEventListener('click', function(){
     token = r.token; localStorage.setItem('df_token', token);
     document.getElementById('miPw').value = '';
     msg('Signed in. Welcome to the Forge.');
-    showHome();
+    goHome();
   }));
 });
 document.getElementById('btnAddPasskey').addEventListener('click', function(){
@@ -1414,6 +1499,316 @@ document.getElementById('btnAddPasskey').addEventListener('click', function(){
     }).catch(function(){ done(); msg('Adding the passkey was cancelled.', true); });
   }).catch(function(){ done(); msg('The door stumbled. Please try again.', true); });
 });
+function doSignOut(){
+  call('signout').then(function(){
+    token=''; localStorage.removeItem('df_token'); msg('Signed out. The door keeps your place.');
+    showGate();
+  });
+}
+document.getElementById('btnSignOut').addEventListener('click', doSignOut);
+document.getElementById('navSignOut').addEventListener('click', function(e){ e.preventDefault(); doSignOut(); });
+document.getElementById('btnAck').addEventListener('click', function(){
+  withBusy(this, call('signacknowledgment', {signatureName: document.getElementById('ackName').value}).then(function(r){
+    msg(r.ok ? 'The acknowledgment is signed and kept with your account.' : r.error, !r.ok);
+    refresh();
+  }));
+});
+document.getElementById('btnGen').addEventListener('click', function(){ withBusy(this, genCode()); });
+document.getElementById('btnSettings').addEventListener('click', function(){
+  withBusy(this, call('adminsettings', {
+    bookReaderUrl: document.getElementById('setReader').value,
+    gameUrl: document.getElementById('setGame').value
+  }).then(function(r){ msg(r.ok ? 'Settings saved.' : r.error, !r.ok); refresh(); }));
+});
+
+if (token) { showHome(); } else { showGate(); }
+</script>
+</body>
+</html>`;
+
+/* ------------------------------------------------------------------ */
+/* The create-account page (rebuild #7, Joe, 2026-12-21 ~10:45): a    */
+/* dedicated page, reached only by the Create an Account button on   */
+/* the front page. It carries the account form, the Rights Agreement, */
+/* and — directly under the account fields — the coupon field: the   */
+/* one place in this house where a coupon is entered.                */
+/* Rebuild #8 (Joe, 2026-12-21 ~11:04): once the account stands, this */
+/* same page offers the SAVE FINGERPRINT step — the new member sets  */
+/* her print as her key in the same visit. An offer, never a wall:   */
+/* skipping it leaves password sign-in standing exactly as it was.   */
+/* ------------------------------------------------------------------ */
+
+const PAGE_CREATE = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0a0906">
+<meta name="description" content="Create your account at Drexton Forge Writing and Invention LLC — your key to the World of Candomire.">
+<title>Drexton Forge — Create Your Account</title>
+<style>${DOOR_CSS}</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="brand"><div class="b1">DREXTON FORGE</div><div class="b2">Writing and Invention LLC</div></div>
+  <div class="nav">
+    <a href="https://muse.ai/s/drexton-forge-front-door-2-xvf6xwqqxorsxnh/mUhtpqeJqJWgdlmravoJNfoqS7vj0vIjiWxyEhYayCQ">Front Door</a>
+    <a class="keep" href="/">Sign In</a>
+  </div>
+</div>
+
+<div class="wrap">
+  <h1>Create Your Account</h1>
+  <p>One account is your key to the World of Candomire — the book, the game, and everything the Forge builds next. Creating it signs the Rights Agreement below.</p>
+
+  <div id="msg" class="msg" role="status" aria-live="polite"></div>
+
+  <div class="panel">
+    <label for="caName">Your name</label>
+    <input type="text" id="caName" autocomplete="name">
+    <label for="caEmail">Email</label>
+    <input type="email" id="caEmail" autocomplete="email">
+    <div id="caPwWrap">
+    <label for="caPw">Password</label>
+    <input type="password" id="caPw" autocomplete="new-password">
+    <div class="check"><input type="checkbox" id="caShow"><label for="caShow" style="margin:0;text-transform:none;letter-spacing:0;font-size:14px;color:var(--soft);font-family:var(--serif)">Show password</label></div>
+    </div>
+    <div id="couponRow" style="border-top:1px solid var(--edge2);margin-top:18px;padding-top:6px">
+      <label for="caCoupon">Coupon code (if the Forge gave you one)</label>
+      <input type="text" id="caCoupon" placeholder="FORGE-XXXX-XXXX-XXXX-XXXX — or your own full name, if the Forge gave you a name coupon">
+      <p class="small" style="margin:8px 0 0">This is the one place in the house where a coupon is entered. If the Forge gave you a name coupon, type your full name exactly as the Forge wrote it — the standing it carries lands on your account the moment your account is created. No coupon? Leave this empty.</p>
+    </div>
+    <h3>The Rights Agreement</h3>
+    <div class="agreement" id="rightsText"></div>
+    <div class="check">
+      <input type="checkbox" id="caRights">
+      <label for="caRights" style="margin:0;text-transform:none;letter-spacing:0;font-size:14px;color:var(--soft);font-family:var(--serif)">I have read the Rights Agreement and I sign it by creating my account.</label>
+    </div>
+    <div class="row"><button id="btnCreate">Create Account &amp; Sign the Agreement</button></div>
+    <p class="small" style="margin:12px 0 0">Already have an account? <a href="/">← Back to Sign In</a></p>
+  </div>
+
+  <div class="panel hidden" id="fpPanel">
+    <h3 style="margin-top:0">Save Your Fingerprint?</h3>
+    <p>Your account stands, and you are signed in. One offer before you go in: <strong>save your fingerprint</strong>, and from now on you sign in with your print — no password to type, ever. Touch the button below, then touch your fingerprint sensor when your device asks.</p>
+    <p class="small">This is an offer, not a requirement. Skip it and your password sign-in works exactly as it does now — and you can add your fingerprint later, from your account home, whenever you like.</p>
+    <div class="row"><button id="btnSaveFingerprint">Save My Fingerprint</button></div>
+    <div class="row" style="margin-top:10px"><button class="plain" id="btnSkipFingerprint">Not Now — Take Me In</button></div>
+  </div>
+</div>
+
+<footer>
+  &copy; 2026 Drexton Forge Writing and Invention LLC<br>
+  Written by Joseph (Pyra) Lanier and Scarlett Lanier<br>
+  Questions? Write to us at <a href="mailto:pyra@drextonforgewritingandinventionllc.com">pyra@drextonforgewritingandinventionllc.com</a><br>
+  The Prologue is free, forever.
+</footer>
+
+<script>
+var RIGHTS_TEXT = [
+  "RIGHTS AGREEMENT — Drexton Forge Writing and Invention LLC (terms version rights-v1-2026-12-17).",
+  "By creating an account and signing this agreement, you grant Drexton Forge Writing and Invention LLC the right to use the characters and content you create in the World of Candomire — in the books, the game, and the Forge's other works, now and in the future.",
+  "This grant gives you no ownership of Drexton Forge Writing and Invention LLC, no share of the company, and no royalties. What you build here belongs to the world it was built in; the Forge may use it without further payment or permission.",
+  "Your account, your purchases, and your gifts remain yours as described on this page. The Forge may update these terms; the version you signed is kept with your account."
+];
+document.getElementById('rightsText').innerHTML = RIGHTS_TEXT.map(function(p){return '<p>'+p+'</p>'}).join('');
+
+var token = localStorage.getItem('df_token') || '';
+function msg(text, isErr){
+  var m = document.getElementById('msg');
+  m.textContent = text || '';
+  m.className = 'msg' + (isErr ? ' err' : (text ? ' ok' : ''));
+  m.style.display = text ? 'block' : 'none';
+  if (text) window.scrollTo({top:0, behavior:'smooth'});
+}
+function call(action, body){
+  return fetch('/api/' + action, {
+    method:'POST',
+    headers:{'Content-Type':'application/json','X-Session':token},
+    body: JSON.stringify(body || {})
+  }).then(function(r){ return r.json(); });
+}
+function withBusy(btn, p){
+  if (btn) btn.disabled = true;
+  return Promise.resolve(p).then(function(v){ if (btn) btn.disabled = false; return v; },
+    function(e){ if (btn) btn.disabled = false; throw e; });
+}
+function b64urlToBuf(s){ s=String(s).replace(/-/g,'+').replace(/_/g,'/'); while(s.length%4) s+='='; var bin=atob(s); var b=new Uint8Array(bin.length); for(var i=0;i<bin.length;i++) b[i]=bin.charCodeAt(i); return b.buffer; }
+function bufToB64url(buf){ var b=new Uint8Array(buf); var s=''; for(var i=0;i<b.length;i++) s+=String.fromCharCode(b[i]); return btoa(s).replace(/\\+/g,'-').replace(/\//g,'_').replace(/=+$/,''); }
+// Door law (Joe, 2026-12-20, final form): account creation, like every
+// sign-in, lands on the HOME PAGE — the Front Door — never anywhere else.
+function goHome(){
+  call('getsession', {}).then(function(r){
+    if (r && r.ok && r.frontDoorUrl){ location.href = r.frontDoorUrl; return; }
+    location.href = '/';
+  }).catch(function(){ location.href = '/'; });
+}
+document.getElementById('caShow').addEventListener('change', function(){
+  document.getElementById('caPw').type = this.checked ? 'text' : 'password';
+});
+document.getElementById('btnCreate').addEventListener('click', function(){
+  withBusy(this, call('createaccount', {
+    name: document.getElementById('caName').value,
+    email: document.getElementById('caEmail').value,
+    password: document.getElementById('caPw').value,
+    rightsAccepted: document.getElementById('caRights').checked,
+    couponCode: document.getElementById('caCoupon').value
+  }).then(function(r){
+    if (!r.ok){ msg(r.error, true); return; }
+    token = r.token; localStorage.setItem('df_token', token);
+    msg(r.message || 'Your account stands, and the agreement is signed with it. Welcome to the Forge.');
+    offerFingerprint();
+  }));
+});
+// Rebuild #8 (Joe, 2026-12-21 ~11:04): the fingerprint save stands on
+// this page, offered in the same visit, the moment the account is made
+// — the new member sets her print as her key while she is here. An
+// OFFER, never a wall: skipping it leaves password sign-in standing
+// exactly as it was, and the fingerprint can still be added later,
+// from the account home. A device with no passkey support skips the
+// offer silently and takes her straight in.
+function offerFingerprint(){
+  if (!window.PublicKeyCredential){ goHome(); return; }
+  var panel = document.getElementById('fpPanel');
+  panel.classList.remove('hidden');
+  panel.scrollIntoView({behavior:'smooth', block:'center'});
+}
+document.getElementById('btnSkipFingerprint').addEventListener('click', function(){ goHome(); });
+document.getElementById('btnSaveFingerprint').addEventListener('click', function(){
+  var btn = this;
+  btn.disabled = true;
+  var done = function(){ btn.disabled = false; };
+  call('passkeyregisterstart', {}).then(function(st){
+    if (!st.ok){ done(); msg(st.error, true); return; }
+    var opts = st.publicKey;
+    opts.challenge = b64urlToBuf(opts.challenge);
+    opts.user.id = b64urlToBuf(opts.user.id);
+    opts.excludeCredentials = (opts.excludeCredentials || []).map(function(c){ return {type:'public-key', id: b64urlToBuf(c.id)}; });
+    navigator.credentials.create({publicKey: opts}).then(function(cred){
+      call('passkeyregisterfinish', {
+        challengeId: st.challengeId,
+        id: bufToB64url(cred.rawId),
+        rawId: bufToB64url(cred.rawId),
+        type: cred.type,
+        label: 'Phone fingerprint',
+        response: {
+          clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+          attestationObject: bufToB64url(cred.response.attestationObject)
+        }
+      }).then(function(r){
+        done();
+        if (!r.ok){ msg(r.error, true); return; }
+        msg('Your fingerprint is saved. From now on, your print is your key at this door.');
+        goHome();
+      });
+    }).catch(function(){ done(); msg('Saving the fingerprint was cancelled — your account is fine either way. Save it now, or take yourself in without it.', true); });
+  }).catch(function(){ done(); msg('The door stumbled. Please try again, or take yourself in without the fingerprint.', true); });
+});
+</script>
+</body>
+</html>`;
+
+/* ------------------------------------------------------------------ */
+/* The claim page (rebuild #7, Joe, 2026-12-21): the Administrator's  */
+/* claim ceremony, on its own page, linked from NOWHERE in the       */
+/* house. It stands only until the Administrator's fingerprint is    */
+/* laid down — claimstart itself refuses once he stands — and no     */
+/* visitor or member ever meets it on a public road.                 */
+/* ------------------------------------------------------------------ */
+
+const PAGE_CLAIM = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0a0906">
+<meta name="description" content="The Administrator's claim — Drexton Forge Writing and Invention LLC.">
+<title>Drexton Forge — Administrator Claim</title>
+<style>${DOOR_CSS}</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="brand"><div class="b1">DREXTON FORGE</div><div class="b2">Writing and Invention LLC</div></div>
+  <div class="nav">
+    <a href="https://muse.ai/s/drexton-forge-front-door-2-xvf6xwqqxorsxnh/mUhtpqeJqJWgdlmravoJNfoqS7vj0vIjiWxyEhYayCQ">Front Door</a>
+  </div>
+</div>
+
+<div class="wrap">
+  <h1>Claim This Door — Administrator</h1>
+  <p>This page is linked from nowhere in the house. It stands only until the Administrator's fingerprint is laid down; then the claim closes forever.</p>
+
+  <div id="msg" class="msg" role="status" aria-live="polite"></div>
+
+  <div class="panel">
+    <div id="claimBlock">
+      <p class="small">Administrator — this account is built on your fingerprint, and the fingerprint comes first. Tap the button and touch the sensor when your phone asks, perhaps twice. Your fingerprint is captured first, and it becomes the lock itself. Then your name, your email, the setup token, and the rights box — and you are in. This account takes no password, and it never will: there is no password box on this page because there is no password.</p>
+      <div class="row"><button class="hero" id="btnClaimCapture" type="button">Capture My Fingerprint</button></div>
+      <p class="small" id="claimStatus" style="text-align:center;margin:10px 0 0"></p>
+    </div>
+    <label for="claimName">Your name</label>
+    <input type="text" id="claimName" autocomplete="name">
+    <label for="claimEmail">Email</label>
+    <input type="email" id="claimEmail" autocomplete="email">
+    <label for="claimSetup">Setup token (Administrator only)</label>
+    <input type="text" id="claimSetup">
+    <h3>The Rights Agreement</h3>
+    <div class="agreement" id="claimRightsText"></div>
+    <div class="check">
+      <input type="checkbox" id="claimRights">
+      <label for="claimRights" style="margin:0;text-transform:none;letter-spacing:0;font-size:14px;color:var(--soft);font-family:var(--serif)">I have read the Rights Agreement and I sign it by claiming my account.</label>
+    </div>
+    <div class="row"><button id="btnClaimFinish">Build My Account on My Fingerprint</button></div>
+  </div>
+</div>
+
+<footer>
+  &copy; 2026 Drexton Forge Writing and Invention LLC<br>
+  Written by Joseph (Pyra) Lanier and Scarlett Lanier<br>
+  Questions? Write to us at <a href="mailto:pyra@drextonforgewritingandinventionllc.com">pyra@drextonforgewritingandinventionllc.com</a><br>
+  The Prologue is free, forever.
+</footer>
+
+<script>
+var RIGHTS_TEXT = [
+  "RIGHTS AGREEMENT — Drexton Forge Writing and Invention LLC (terms version rights-v1-2026-12-17).",
+  "By creating an account and signing this agreement, you grant Drexton Forge Writing and Invention LLC the right to use the characters and content you create in the World of Candomire — in the books, the game, and the Forge's other works, now and in the future.",
+  "This grant gives you no ownership of Drexton Forge Writing and Invention LLC, no share of the company, and no royalties. What you build here belongs to the world it was built in; the Forge may use it without further payment or permission.",
+  "Your account, your purchases, and your gifts remain yours as described on this page. The Forge may update these terms; the version you signed is kept with your account."
+];
+document.getElementById('claimRightsText').innerHTML = RIGHTS_TEXT.map(function(p){return '<p>'+p+'</p>'}).join('');
+
+var token = localStorage.getItem('df_token') || '';
+var claimCred = null;
+function msg(text, isErr){
+  var m = document.getElementById('msg');
+  m.textContent = text || '';
+  m.className = 'msg' + (isErr ? ' err' : (text ? ' ok' : ''));
+  m.style.display = text ? 'block' : 'none';
+  if (text) window.scrollTo({top:0, behavior:'smooth'});
+}
+function call(action, body){
+  return fetch('/api/' + action, {
+    method:'POST',
+    headers:{'Content-Type':'application/json','X-Session':token},
+    body: JSON.stringify(body || {})
+  }).then(function(r){ return r.json(); });
+}
+function withBusy(btn, p){
+  if (btn) btn.disabled = true;
+  return Promise.resolve(p).then(function(v){ if (btn) btn.disabled = false; return v; },
+    function(e){ if (btn) btn.disabled = false; throw e; });
+}
+function b64urlToBuf(s){ s=String(s).replace(/-/g,'+').replace(/_/g,'/'); while(s.length%4) s+='='; var bin=atob(s); var b=new Uint8Array(bin.length); for(var i=0;i<bin.length;i++) b[i]=bin.charCodeAt(i); return b.buffer; }
+function bufToB64url(buf){ var b=new Uint8Array(buf); var s=''; for(var i=0;i<b.length;i++) s+=String.fromCharCode(b[i]); return btoa(s).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,''); }
+// Door law (Joe, 2026-12-20, final form): the claim, like every
+// sign-in, lands on the HOME PAGE — the Front Door — never anywhere else.
+function goHome(){
+  call('getsession', {}).then(function(r){
+    if (r && r.ok && r.frontDoorUrl){ location.href = r.frontDoorUrl; return; }
+    location.href = '/';
+  }).catch(function(){ location.href = '/'; });
+}
 document.getElementById('btnClaimCapture').addEventListener('click', function(){
   if (!window.PublicKeyCredential){ msg('This device does not offer passkeys.', true); return; }
   var btn = this;
@@ -1440,80 +1835,28 @@ document.getElementById('btnClaimCapture').addEventListener('click', function(){
     }).catch(function(){ done(); msg('Capturing the fingerprint was cancelled. Tap the button to try again.', true); });
   }).catch(function(){ done(); msg('The door stumbled. Please try again.', true); });
 });
-document.getElementById('btnCreate').addEventListener('click', function(){
-  var name = document.getElementById('caName').value;
-  var email = document.getElementById('caEmail').value;
-  var rightsAccepted = document.getElementById('caRights').checked;
-  var setupToken = document.getElementById('caSetup').value;
-  if (claimMode){
-    if (!claimCred){
-      msg('First, capture your fingerprint — tap "Capture My Fingerprint" at the top of this panel.', true);
-      var capBtn = document.getElementById('btnClaimCapture');
-      if (capBtn && capBtn.scrollIntoView) capBtn.scrollIntoView({ block: 'center' });
-      return;
-    }
-    withBusy(this, call('claimfinish', {
-      challengeId: claimCred.challengeId, id: claimCred.id, rawId: claimCred.rawId, type: claimCred.type,
-      response: claimCred.response,
-      name: name, email: email, rightsAccepted: rightsAccepted, setupToken: setupToken
-    }).then(function(r){
-      if (!r.ok){ msg(r.error, true); return; }
-      token = r.token; localStorage.setItem('df_token', token);
-      claimCred = null;
-      msg('Boom — you are in, Administrator. Your fingerprint is the lock of this door, and it is the only key.');
-      showHome();
-    }));
+document.getElementById('btnClaimFinish').addEventListener('click', function(){
+  if (!claimCred){
+    msg('First, capture your fingerprint — tap "Capture My Fingerprint" at the top of this panel.', true);
+    var capBtn = document.getElementById('btnClaimCapture');
+    if (capBtn && capBtn.scrollIntoView) capBtn.scrollIntoView({ block: 'center' });
     return;
   }
-  withBusy(this, call('createaccount', {
-    name: document.getElementById('caName').value,
-    email: document.getElementById('caEmail').value,
-    password: document.getElementById('caPw').value,
-    rightsAccepted: document.getElementById('caRights').checked,
-    setupToken: document.getElementById('caSetup').value
+  withBusy(this, call('claimfinish', {
+    challengeId: claimCred.challengeId, id: claimCred.id, rawId: claimCred.rawId, type: claimCred.type,
+    response: claimCred.response,
+    name: document.getElementById('claimName').value,
+    email: document.getElementById('claimEmail').value,
+    rightsAccepted: document.getElementById('claimRights').checked,
+    setupToken: document.getElementById('claimSetup').value
   }).then(function(r){
     if (!r.ok){ msg(r.error, true); return; }
     token = r.token; localStorage.setItem('df_token', token);
-    if (r.account && r.account.role === 'administrator'){
-      msg('Your account is built, Administrator. One step remains in the building: lay down your fingerprint — tap "Add a Passkey" below and touch the sensor. From that touch on, your fingerprint is the only key to this door.');
-      showHome();
-      var pkBtn = document.getElementById('btnAddPasskey');
-      if (pkBtn && pkBtn.scrollIntoView) pkBtn.scrollIntoView({ block: 'center' });
-      return;
-    }
-    msg('Your account stands, and the agreement is signed with it. Welcome to the Forge.');
-    showHome();
+    claimCred = null;
+    msg('Boom — you are in, Administrator. Your fingerprint is the lock of this door, and it is the only key.');
+    goHome();
   }));
 });
-function doSignOut(){
-  call('signout').then(function(){
-    token=''; localStorage.removeItem('df_token'); msg('Signed out. The door keeps your place.');
-    showGate();
-  });
-}
-document.getElementById('btnSignOut').addEventListener('click', doSignOut);
-document.getElementById('navSignOut').addEventListener('click', function(e){ e.preventDefault(); doSignOut(); });
-document.getElementById('btnAck').addEventListener('click', function(){
-  withBusy(this, call('signacknowledgment', {signatureName: document.getElementById('ackName').value}).then(function(r){
-    msg(r.ok ? 'The acknowledgment is signed and kept with your account.' : r.error, !r.ok);
-    refresh();
-  }));
-});
-document.getElementById('btnRedeem').addEventListener('click', function(){
-  withBusy(this, call('redeemgiftcode', {code: document.getElementById('gcCode').value}).then(function(r){
-    msg(r.ok ? r.message : r.error, !r.ok);
-    refresh();
-  }));
-});
-document.getElementById('btnGen').addEventListener('click', function(){ withBusy(this, genCode()); });
-document.getElementById('btnSettings').addEventListener('click', function(){
-  withBusy(this, call('adminsettings', {
-    bookReaderUrl: document.getElementById('setReader').value,
-    gameUrl: document.getElementById('setGame').value
-  }).then(function(r){ msg(r.ok ? 'Settings saved.' : r.error, !r.ok); refresh(); }));
-});
-
-if (token) { showHome(); } else { showGate(); }
 </script>
 </body>
 </html>`;

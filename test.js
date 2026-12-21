@@ -135,18 +135,51 @@ async function call(action, body, token) {
     }
     check('server boots and answers /health', up, serverLog.trim().split('\n')[0] || '');
 
-    // The gate page: price sheet, Cash App instruction, footer, no personal data.
+    // The gate page: this is the BACK door (Joe, 2026-12-20 ~15:01) — no
+    // price sheet on it; prices live at the Front Door. Footer stands,
+    // and no personal data ever appears here.
     const html = await (await fetch(`${BASE}/`)).text();
-    check('gate shows the price sheet', html.includes('$10.29 total') && html.includes('Game Master') && html.includes('$15 / month'));
-    check('gate shows the Cash App payment instruction', html.includes('$DrextonForge') && html.includes('Cash App'));
+    check('the back door carries NO price sheet (Joe, 2026-12-20: it does not need to be there)', !html.includes('The Price Sheet') && !html.includes('$10.29 total'));
     check('gate footer is the settled four lines', html.includes('Drexton Forge Writing and Invention LLC') && html.includes('Written by Joseph (Pyra) Lanier and Scarlett Lanier') && html.includes('The Prologue is free, forever.'));
     check('gate carries no personal information', !/Port Huron|ejackson|mrjackson/i.test(html));
-    // Joe's final pricing ruling (2026-12-20 ~02:30) + his ADV-02 tap
-    // (~02:59): the monthly Player subscription does NOT carry the
-    // novels; a Player Lifetime pass DOES. The superseded "Player gets
-    // the book" wording must never come back.
-    check('price sheet states the settled model (novels apart; a lifetime pass carries the book)',
-      html.includes('everything except the novels') && html.includes('includes the book as well') && !html.includes('and the book — listen on the site anytime'));
+    // Rebuild #7 (Joe, 2026-12-21 ~10:41–10:45): the front page is the
+    // FRONT PAGE only. It carries a Create an Account BUTTON; the button
+    // lands on a dedicated create-account page; the coupon field stands
+    // on that page and nowhere else; and the Administrator setup stands
+    // on its own unlinked page, which no public page carries or links.
+    check('rebuild #7: the front page carries a Create an Account button', html.includes('id="btnCreateAccount"') && html.includes('href="/create"'));
+    check('rebuild #7: the front page carries NO create-account form and NO coupon field', !html.includes('id="caName"') && !html.includes('id="caCoupon"') && !html.includes('id="gcCode"') && !html.includes('id="btnCreate"'));
+    check('rebuild #7: the front page carries NO administrator setup furniture', !html.includes('id="claimBlock"') && !html.includes('id="caSetup"') && !html.includes('id="setupRow"') && !html.includes('id="firstNote"'));
+    const createHtml = await (await fetch(`${BASE}/create`)).text();
+    check('rebuild #7: the Create an Account button lands on a dedicated create-account page', createHtml.includes('id="caName"') && createHtml.includes('id="btnCreate"') && createHtml.includes("call('createaccount', {"));
+    check('rebuild #7: the coupon field stands on the create page, directly under the account fields', createHtml.includes('id="caCoupon"') && createHtml.includes('couponCode') && createHtml.indexOf('id="caPw"') < createHtml.indexOf('id="caCoupon"') && createHtml.indexOf('id="caCoupon"') < createHtml.indexOf('id="caRights"'));
+    check('rebuild #7: the create page carries NO administrator setup furniture either', !createHtml.includes('id="claimBlock"') && !createHtml.includes('id="caSetup"') && !createHtml.includes('Setup token'));
+    // Rebuild #8 (Joe, 2026-12-21 ~11:04): the create-account page offers
+    // the SAVE FINGERPRINT step — after the account fields and the coupon
+    // field — so a new member sets her print as her key in the same visit.
+    // An offer with a way past it, standing on this page and no other.
+    check('rebuild #8: the create page presents the fingerprint save, in plain words, after the coupon field',
+      createHtml.includes('id="fpPanel"') && createHtml.includes('id="btnSaveFingerprint"') && createHtml.includes('Save Your Fingerprint')
+      && createHtml.includes("call('passkeyregisterstart', {})") && createHtml.indexOf('id="caCoupon"') < createHtml.indexOf('id="fpPanel"'));
+    check('rebuild #8: the fingerprint offer is an offer, not a wall — the skip stands beside it, and creation offers it instead of riding straight home',
+      createHtml.includes('id="btnSkipFingerprint"') && createHtml.includes('offerFingerprint();') && createHtml.includes("getElementById('btnSkipFingerprint')"));
+    const claimHtml = await (await fetch(`${BASE}/claim`)).text();
+    check('rebuild #7: the claim block stands on its own page — fingerprint first', claimHtml.includes('btnClaimCapture') && claimHtml.includes("call('claimstart', {})"));
+    check('rebuild #7: neither public page links to the claim page', !html.includes('href="/claim"') && !createHtml.includes('href="/claim"'));
+    check('rebuild #8: the fingerprint save stands on NO other public page',
+      !html.includes('id="btnSaveFingerprint"') && !html.includes('id="fpPanel"') && !claimHtml.includes('id="btnSaveFingerprint"') && !claimHtml.includes('id="fpPanel"'));
+    // The road home (Joe, 2026-12-21 ~09:06): the back page he lands on
+    // carried no way to the front page — on a phone the top bar's plain
+    // Front Door text link is hidden by the small-screen rule (only
+    // .keep links survive it), and the Administrator suite had no home
+    // control at all. Both controls now stand in the page, wired to the
+    // session's frontDoorUrl by the page script.
+    check('the sticky top bar carries a Home — Front Door control that survives the phone layout (keep class)',
+      html.includes('id="navHome"') && html.includes('keep hidden home-btn') && html.includes('>Home — Front Door</a>'));
+    check('the Administrator suite opens with its own Home — Front Door button',
+      html.includes('id="adminHome"') && html.includes('class="btnlink"'));
+    check('both home controls are wired to the session frontDoorUrl in the page script',
+      html.includes('var homeUrl = s.frontDoorUrl') && html.includes("getElementById('navHome').setAttribute('href', homeUrl)") && html.includes("getElementById('adminHome').setAttribute('href', homeUrl)"));
 
     const gate = await call('getgatestate');
     check('gate state: no Administrator claimed yet', gate.ok && gate.hasAccounts === false);
@@ -155,19 +188,40 @@ async function call(action, body, token) {
     let r = await call('createaccount', { name: 'No Rights', email: 'norights@example.invalid', password: 'password123', rightsAccepted: false });
     check('create account without rights agreement is refused', !r.ok && /rights agreement/i.test(r.error), r.error);
 
-    // First account without the setup token is refused (the door cannot be stolen).
+    // Rebuild #7 (Joe, 2026-12-21 ~10:41): account creation is NEVER the
+    // Administrator claim — the old check ("first account without setup
+    // token is refused") is SUPERSEDED. Creation before the claim stands
+    // as a plain member; the door is claimed in the fingerprint ceremony
+    // below, and by nothing else.
     r = await call('createaccount', { name: 'Stranger', email: 'stranger@example.invalid', password: 'password123', rightsAccepted: true });
-    check('first account without setup token is refused', !r.ok && /setup token/i.test(r.error), r.error);
+    check('rebuild #7: account creation before the claim stands as a plain member (never the Administrator setup)', r.ok && r.account.role === 'member', r.error);
 
-    // The Administrator claims the door with the setup token.
-    r = await call('createaccount', { name: 'Test Administrator', email: 'admin@example.invalid', rightsAccepted: true, setupToken: SETUP_TOKEN });
-    check('Administrator claims the door with the setup token — and NO password (Joe, 2026-12-20: username, then fingerprint)', r.ok && r.account.role === 'administrator');
+    // The Administrator claims the door BY FINGERPRINT, captured first
+    // (Joe, 2026-12-20 ~15:02: "Capture my fingerprint first. Use my
+    // fingerprint as the lock.").
+    const joeAuth = makeAuthenticator();
+    r = await call('claimstart', {});
+    check('the claim ceremony opens — fingerprint first, before any account exists', r.ok && !!r.challengeId, r.error);
+    const claimStart1 = r;
+    r = await call('claimfinish', { challengeId: claimStart1.challengeId, ...attestationFor(joeAuth, claimStart1.publicKey.challenge), name: 'Test Administrator', email: 'admin@example.invalid', rightsAccepted: true, setupToken: 'wrong-token' });
+    check('a claim with a wrong setup token is refused (the fingerprint alone does not steal the door)', !r.ok, r.error);
+    r = await call('claimstart', {});
+    const claimStart2 = r;
+    r = await call('claimfinish', { challengeId: claimStart2.challengeId, ...attestationFor(joeAuth, claimStart2.publicKey.challenge), name: 'Test Administrator', email: 'admin@example.invalid', rightsAccepted: true, setupToken: SETUP_TOKEN });
+    check('Administrator claims the door by fingerprint — no password exists, the fingerprint IS the lock', r.ok && r.account.role === 'administrator', r.error);
     const adminToken = r.token;
+    r = await call('claimstart', {});
+    check('the claim ceremony closes once the Administrator stands', !r.ok, r.error);
 
     // A plain member joins.
     r = await call('createaccount', { name: 'Test Member', email: 'member@example.invalid', password: 'memberpass123', rightsAccepted: true });
     check('member account created', r.ok && r.account.role === 'member');
     const memberToken = r.token;
+
+    // Even WITH the setup token in hand, creation stands as a plain
+    // member — the token is not read on the creation road at all.
+    r = await call('createaccount', { name: 'Token Tourist', email: 'tourist@example.invalid', password: 'touristpass123', rightsAccepted: true, setupToken: SETUP_TOKEN });
+    check('rebuild #7: even with the setup token, account creation stands as a plain member', r.ok && r.account.role === 'member', r.error);
 
     // Redemption before the acknowledgment is refused.
     r = await call('redeemgiftcode', { code: 'FORGE-AAAA-AAAA-AAAA-AAAA' }, memberToken);
@@ -202,6 +256,8 @@ async function call(action, body, token) {
     check('member redeems the BOOK code', r.ok && r.grant === 'BOOK', r.message || r.error);
     r = await call('getsession', {}, memberToken);
     check('entitled member is served the book (Reader link present)', r.ok && r.hasBook && !!r.bookReaderUrl, r.bookReaderUrl ? 'reader link served' : 'no link');
+    check('a member session carries the public rooms (Front Door + Music Room + Studios)', !!r.frontDoorUrl && !!r.musicRoomUrl && !!r.studiosUrl);
+    check('rebuild #7: a member session carries NO administrator payload', r.ok && !('members' in r) && !('giftCodes' in r) && !('settings' in r) && !('pendingRecipients' in r));
 
     // Same code twice: already used, nothing more granted.
     r = await call('redeemgiftcode', { code: bookCode }, memberToken);
@@ -215,6 +271,10 @@ async function call(action, body, token) {
     r = await call('getsession', {}, scarletToken);
     const c2 = r.giftCodes.find((c) => c.code === bookCode2);
     check('the refused code still stands unredeemed in the admin list', c2 && c2.status === 'unredeemed', c2 ? c2.status : 'missing');
+    check('an administrator is served the whole house without holding the grants', r.hasBook && !!r.bookReaderUrl && r.hasPlayer && !!r.gameUrl, 'admin override');
+    check('the public rooms ride an admin session too (Front Door + Music Room + Studios)', !!r.frontDoorUrl && !!r.musicRoomUrl && !!r.studiosUrl);
+    check('the admin session frontDoorUrl is the exact address the home buttons carry',
+      r.frontDoorUrl === 'https://muse.ai/s/drexton-forge-front-door-2-xvf6xwqqxorsxnh/mUhtpqeJqJWgdlmravoJNfoqS7vj0vIjiWxyEhYayCQ', r.frontDoorUrl);
 
     // Revoke it; redemption then reads as withdrawn.
     r = await call('revokegiftcode', { code: bookCode2 }, scarletToken);
@@ -320,6 +380,43 @@ async function call(action, body, token) {
     // Joe's back door: the gate's passkey flow reads no name and no password.
     const pageHtml = await (await fetch(`${BASE}/`)).text();
     check('the gate\u2019s passkey sign-in asks for no name and no password', pageHtml.includes("call('passkeyauthstart', {})") && pageHtml.includes('btnPasskeySignIn'));
+    // Rebuild #3 (Joe, 2026-12-20 ~18:11): "Number one priority is sign
+    // in, sign out. I need to be able to get in with my fingerprint. And
+    // everybody else needs to be able to get in with their username and
+    // password." The ~15:01 no-password-form check is SUPERSEDED for
+    // members: the gate now carries a member sign-in form in its own
+    // clearly separate section — while the Administrator's claim area
+    // still holds NO password field of any kind.
+    const claimArea = claimHtml.slice(claimHtml.indexOf('id="claimBlock"'), claimHtml.indexOf('id="claimName"'));
+    check('rebuild #3/#7: NO password field anywhere in the Administrator claim area', claimArea.includes('btnClaimCapture') && !claimArea.includes('type="password"') && !claimArea.includes('id="miPw"') && !claimArea.includes('id="miUser"'), 'the fingerprint stands alone on the claim page');
+    const memberArea = pageHtml.slice(pageHtml.indexOf('id="memberSignIn"'), pageHtml.indexOf('Create Your Account'));
+    check('rebuild #3: the member sign-in form stands on the gate, in its own section', memberArea.includes('id="miUser"') && memberArea.includes('id="miPw"') && memberArea.includes('id="btnMemberSignIn"'), 'username + password + Sign In button, apart from the Administrator\u2019s fingerprint');
+    check('rebuild #3: the member button is wired to the password sign-in road', pageHtml.includes("call('signin', { identifier: identifier, password: password })"));
+    check('rebuild #3: the page states the split in plain words', pageHtml.includes('The Administrator gets in with his fingerprint') && pageHtml.includes('Members \u2014 Sign In with Your Username and Password'));
+    check('rebuild #6/#7 (Joe\u2019s door law, 2026-12-20): a fresh sign-in lands on the home page', pageHtml.includes('function goHome()') && pageHtml.includes('location.href = r.frontDoorUrl') && (pageHtml.split('goHome();').length - 1) >= 2 && createHtml.includes('location.href = r.frontDoorUrl') && createHtml.includes('goHome();') && claimHtml.includes('location.href = r.frontDoorUrl') && claimHtml.includes('goHome();'), 'member sign-in and passkey sign-in on the front page, account creation on /create, the claim on /claim — every success rides goHome to the Front Door');
+
+    // Rebuild #3, the member road itself: a member gets in with a
+    // username — her full name, her email, or the part of her email
+    // before the @ — and her password; a wrong password is refused;
+    // the session the road issues signs out clean.
+    r = await call('signin', { identifier: 'Test Member', password: 'memberpass123' });
+    check('rebuild #3: a member signs in with her full name as the username', r.ok && r.account.role === 'member', r.error);
+    r = await call('signin', { identifier: 'member', password: 'memberpass123' });
+    check('rebuild #3: a member signs in with the part of her email before the @', r.ok && r.account.role === 'member', r.error);
+    r = await call('signin', { identifier: 'member@example.invalid', password: 'wrongpass999' });
+    check('rebuild #3: a wrong member password is refused', !r.ok && /do not match/i.test(r.error), r.error);
+    r = await call('signin', { identifier: 'member@example.invalid', password: 'memberpass123' });
+    const memberPwToken = r.token;
+    check('rebuild #3: the member password sign-in issues a session', r.ok && !!memberPwToken, r.error);
+    r = await call('getsession', {}, memberPwToken);
+    check('rebuild #3: the password session is the member\u2019s own', r.ok && r.account.email === 'member@example.invalid');
+    r = await call('signout', {}, memberPwToken);
+    const afterOut = await call('getsession', {}, memberPwToken);
+    check('rebuild #3: sign-out ends the member\u2019s password session', r.ok && !afterOut.ok);
+    // The Administrator on the password road — by his own name, in the
+    // member form's shape — is still refused: his door is fingerprint only.
+    r = await call('signin', { identifier: 'Test Administrator', password: 'somepassword123' });
+    check('rebuild #3: the Administrator is refused on the password road, by name as by email', !r.ok && /fingerprint/i.test(r.error), r.error);
 
     // No-password law (Joe, 2026-12-20 ~14:46, final form): the
     // Administrator's account is built with no password at all — username,
@@ -330,12 +427,13 @@ async function call(action, body, token) {
     r = await call('signin', { identifier: 'admin@example.invalid', password: '' });
     check('an empty password is refused for the Administrator too', !r.ok, r.error);
 
-    // The Administrator registers his fingerprint on the claim session.
-    const joeAuth = makeAuthenticator();
+    // The Administrator's fingerprint already stands — it was captured in
+    // the claim ceremony itself. Registering the same fingerprint again
+    // is refused: one lock, laid down once.
     r = await call('passkeyregisterstart', {}, adminToken);
     const jStart = r;
     r = await call('passkeyregisterfinish', { challengeId: jStart.challengeId, ...attestationFor(joeAuth, jStart.publicKey.challenge) }, adminToken);
-    check('the Administrator registers his fingerprint passkey', r.ok && !!r.passkey, r.ok ? r.passkey.label : r.error);
+    check('the same fingerprint cannot be laid down twice', !r.ok, r.error);
 
     // Usernameless: auth start with NO identifier — discoverable credential.
     r = await call('passkeyauthstart', {});
@@ -402,6 +500,35 @@ async function call(action, body, token) {
     // Auth start for an account with no passkey fails closed.
     r = await call('passkeyauthstart', { identifier: 'third@example.invalid' });
     check('sign-in start for an account with no passkey fails closed', !r.ok, r.error);
+
+    /* ---- Rebuild #8: the fingerprint save at creation (Joe, 2026-12-21
+     * ~11:04). The browser at the offer step holds exactly what this
+     * phase holds: the fresh session createaccount just returned. ---- */
+    // She saves her fingerprint at creation → she signs in by passkey.
+    r = await call('createaccount', { name: 'Fingerprint Newcomer', email: 'fp-new@example.invalid', password: 'fpnewpass123', rightsAccepted: true });
+    const fpFreshToken = r.token;
+    check('rebuild #8: a fresh account stands for the fingerprint-save walk', r.ok && !!fpFreshToken, r.error);
+    const fpAuth = makeAuthenticator();
+    r = await call('passkeyregisterstart', {}, fpFreshToken);
+    const fpStart = r;
+    check('rebuild #8: fingerprint registration opens on the just-created session', r.ok && !!r.challengeId, r.error);
+    r = await call('passkeyregisterfinish', { challengeId: fpStart.challengeId, ...attestationFor(fpAuth, fpStart.publicKey.challenge) }, fpFreshToken);
+    check('rebuild #8: the fingerprint is saved at creation', r.ok && !!r.passkey, r.ok ? r.passkey.label : r.error);
+    await call('signout', {}, fpFreshToken);
+    r = await call('passkeyauthstart', { identifier: 'fp-new@example.invalid' });
+    const fpAuthStart = r;
+    r = await call('passkeyauthfinish', { challengeId: fpAuthStart.challengeId, ...assertionFor(fpAuth, fpAuthStart.publicKey.challenge) });
+    check('rebuild #8: the member who saved a fingerprint at creation signs in by passkey', r.ok && !!r.token && r.account.email === 'fp-new@example.invalid', r.ok ? r.account.email : r.error);
+    // She skips it → ordinary sign-in stands untouched, no passkey stands.
+    r = await call('createaccount', { name: 'Skip Newcomer', email: 'skip-new@example.invalid', password: 'skippass123', rightsAccepted: true });
+    const skipFreshToken = r.token;
+    check('rebuild #8: a fresh account stands for the skip walk', r.ok && !!skipFreshToken, r.error);
+    await call('signout', {}, skipFreshToken);
+    r = await call('signin', { identifier: 'skip-new@example.invalid', password: 'skippass123' });
+    const skipLiveToken = r.token;
+    check('rebuild #8: the member who skipped the fingerprint still signs in the ordinary way, with her password', r.ok && !!skipLiveToken, r.error);
+    r = await call('getsession', {}, skipLiveToken);
+    check('rebuild #8: the skipped account carries no passkey', r.ok && Array.isArray(r.passkeys) && r.passkeys.length === 0, r.passkeys ? `${r.passkeys.length} passkey(s)` : 'none listed');
 
     /* Door law (Joe, 2026-12-20): each back door opens for its holder alone. */
     // Joe's door — the old password is refused even though it was once right.
@@ -563,23 +690,30 @@ async function call(action, body, token) {
       }
       check('coupon-law phase: a fresh door boots', up3);
 
-      // The Administrator claims this fresh door; Scarlet signs in as herself.
-      let q = await call2b('createaccount', { name: 'Coupon Administrator', email: 'cadmin@example.invalid', password: 'cadminpass123', rightsAccepted: true, setupToken: SETUP_TOKEN });
-      check('coupon-law phase: the Administrator claims the fresh door', q.ok && q.account.role === 'administrator');
+      // The Administrator claims this fresh door — by fingerprint, in
+      // the claim ceremony (rebuild #7: createaccount is never the
+      // claim road); Scarlet signs in as herself.
+      const couponAuth = makeAuthenticator();
+      let q = await call2b('claimstart', {});
+      const couponClaimStart = q;
+      q = await call2b('claimfinish', { challengeId: couponClaimStart.challengeId, ...attestationFor(couponAuth, couponClaimStart.publicKey.challenge), name: 'Coupon Administrator', email: 'cadmin@example.invalid', rightsAccepted: true, setupToken: SETUP_TOKEN });
+      check('coupon-law phase: the Administrator claims the fresh door by fingerprint (createaccount is never the claim road)', q.ok && q.account.role === 'administrator', q.error);
       q = await call2b('signin', { identifier: 'Scarlet', password: key });
       const scarlet2 = q.token;
       q = await call2b('getsession', {}, scarlet2);
       check('coupon-law phase: Geneva and Brett both stand as pending gifts', q.ok && q.pendingRecipients.some((p) => p.name === 'Geneva') && q.pendingRecipients.some((p) => p.name === 'Brett'));
 
-      // Geneva redeems her own name — typed messily, as a person types.
-      q = await call2b('createaccount', { name: 'Geneva Guest', email: 'geneva-guest@example.invalid', password: 'genevaguest123', rightsAccepted: true });
+      // Geneva enters her own name IN THE COUPON FIELD AT CREATION —
+      // typed messily, as a person types (rebuild #7, Joe, 2026-12-21
+      // ~10:45: the coupon lives on the create-account page, and the
+      // lifetime lands with the account itself; no second step).
+      q = await call2b('createaccount', { name: 'Geneva Guest', email: 'geneva-guest@example.invalid', password: 'genevaguest123', rightsAccepted: true, couponCode: '  geneva   jackson ' });
+      check('rebuild #7: the name coupon entered AT CREATION grants Player Lifetime at once', q.ok && q.grant === 'PLAYER_LIFETIME', q.ok ? q.message : q.error);
       const genevaGuest = q.token;
-      await call2b('signacknowledgment', { signatureName: 'Geneva Guest' }, genevaGuest);
-      q = await call2b('redeemgiftcode', { code: '  geneva   jackson ' }, genevaGuest);
-      check('the name coupon redeems: \u201cgeneva jackson\u201d, typed loosely, grants Player Lifetime', q.ok && q.grant === 'PLAYER_LIFETIME', q.ok ? q.message : q.error);
       q = await call2b('getsession', {}, genevaGuest);
       check('Player Lifetime by name includes the BOOK and the game (Joe\u2019s ruling)', q.ok && q.hasPlayer && q.hasBook && !!q.bookReaderUrl && !!q.gameUrl);
       check('the name coupon grants Player standing only — the account stays a member', q.ok && q.account.role === 'member' && q.entitlements.length === 1 && q.entitlements[0].grant === 'PLAYER_LIFETIME');
+      check('rebuild #7: creation applied the coupon with NO acknowledgment signed first', q.ok && !q.acknowledgment, 'the coupon rode in on the creation itself');
 
       // Brett redeems his name in lower case.
       q = await call2b('createaccount', { name: 'Brett Guest', email: 'brett-guest@example.invalid', password: 'brettguest123', rightsAccepted: true });
@@ -593,6 +727,7 @@ async function call(action, body, token) {
       // A name coupon works ONCE: a third member gets nothing from either name.
       q = await call2b('createaccount', { name: 'Late Guest', email: 'late-guest@example.invalid', password: 'lateguest123', rightsAccepted: true });
       const lateGuest = q.token;
+      const lateGuestId = q.account.id;
       await call2b('signacknowledgment', { signatureName: 'Late Guest' }, lateGuest);
       q = await call2b('redeemgiftcode', { code: 'Geneva Jackson' }, lateGuest);
       check('a second redemption of Geneva\u2019s name is refused as already used', !q.ok && /already been used/i.test(q.error), q.error);
@@ -600,6 +735,30 @@ async function call(action, body, token) {
       check('a second redemption of Brett\u2019s name is refused as already used', !q.ok && /already been used/i.test(q.error), q.error);
       q = await call2b('getsession', {}, lateGuest);
       check('the refused redemptions granted the late guest nothing', q.ok && !q.hasBook && !q.hasPlayer && q.bookReaderUrl === '' && q.gameUrl === '');
+
+      // Rebuild #7: an unknown coupon at creation refuses the creation
+      // itself, in plain words, and leaves NO account standing behind it.
+      q = await call2b('createaccount', { name: 'Coupon Misfit', email: 'misfit@example.invalid', password: 'misfitpass123', rightsAccepted: true, couponCode: 'Geneva Bridges' });
+      check('rebuild #7: an unknown coupon at creation is refused in plain words', !q.ok && /match any gift/i.test(q.error), q.error);
+      q = await call2b('signin', { identifier: 'misfit@example.invalid', password: 'misfitpass123' });
+      check('rebuild #7: the refused coupon left NO account standing', !q.ok, q.error);
+
+      // Rebuild #7 (Joe, 2026-12-21 ~10:44): the direct grant — the
+      // Administrator writes the standing onto a named member's account
+      // herself, so Geneva simply signs in and finds her lifetime
+      // already there. Narrow by law: Administrators only, the Book or
+      // Player Lifetime only, and every grant lands in the ledger.
+      q = await call2b('admingrant', { accountId: lateGuestId, grant: 'PLAYER_LIFETIME' }, brettGuest);
+      check('rebuild #7: a member calling the direct grant is refused', !q.ok && /Only the Administrator/i.test(q.error), q.error);
+      q = await call2b('admingrant', { accountId: lateGuestId, grant: 'GAME_MASTER' }, scarlet2);
+      check('rebuild #7: the direct grant never carries Game Master', !q.ok && /never Game Master/i.test(q.error), q.error);
+      q = await call2b('admingrant', { accountId: lateGuestId, grant: 'PLAYER_LIFETIME' }, scarlet2);
+      check('rebuild #7: the Administrator grants Player Lifetime directly to a named member account', q.ok && q.grant === 'PLAYER_LIFETIME' && q.account.id === lateGuestId, q.error);
+      q = await call2b('getsession', {}, lateGuest);
+      check('rebuild #7: the granted member\u2019s own session then shows Player standing', q.ok && q.hasPlayer && q.hasBook && !!q.gameUrl && !!q.bookReaderUrl, 'hasPlayer true on her own session');
+      const db2g = JSON.parse(fs.readFileSync(TEST_DATA2, 'utf8'));
+      const grantEntry = db2g.ledger.filter((l) => l.event === 'grant' && l.accountId === lateGuestId).pop();
+      check('rebuild #7: the direct grant stands in the ledger, under the Administrator\u2019s name and Joe\u2019s order', !!grantEntry && /granted directly by Scarlet/.test(grantEntry.note || '') && /Joe\u2019s order/.test(grantEntry.note || ''), grantEntry ? grantEntry.note : 'no grant entry');
 
       // Wrong names — near-misses, crossed names, half-names — match nothing.
       q = await call2b('redeemgiftcode', { code: 'Geneva Bridges' }, lateGuest);
@@ -624,6 +783,17 @@ async function call(action, body, token) {
       check('both pending entries stand fulfilled by their name coupons',
         db2.pendingRecipients.every((p) => !!p.fulfilledCodeId));
     } finally { server3.kill(); }
+
+    // Page-helper integrity: every base64 helper the served page calls must
+    // be defined in it. (Rebuild #3's claim handler called b64d/b64e, which
+    // never existed — the button died before the fingerprint prompt, at
+    // Joe's chair, 2026-12-20 ~19:39 EST. This check stands so it cannot recur.)
+    {
+      const src = fs.readFileSync(__dirname + '/server.js', 'utf8');
+      const called = [...new Set([...src.matchAll(/(?<!\.)\b(b64[A-Za-z0-9]*)\s*\(/g)].map((m) => m[1]))];
+      const missing = called.filter((n) => !new RegExp('function ' + n + '\\s*\\(').test(src));
+      check('every base64 helper the page calls is defined in the page', missing.length === 0, missing.join(', ') || called.join(', '));
+    }
 
     // Final counts in the throwaway database.
     const db = JSON.parse(fs.readFileSync(TEST_DATA, 'utf8'));
