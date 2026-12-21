@@ -601,6 +601,48 @@ const api = {
     return { ok: true, entitlement: ent, grant, account: publicAccount(target) };
   },
 
+  /* The Book Gate (Joe, 2026-12-21 ~17:41): the “Listen to the Book”
+   * button at the top of the member home page rides through this gate,
+   * and the gate judges the member's standing HERE, on the server —
+   * never in the page. The whole book is handed only to a member whose
+   * standing carries it: a Book grant, a Player Lifetime (which
+   * includes the book, by hasGrant), a Game Master standing, or the
+   * Administrator. Everyone else signed in is handed the Prologue
+   * alone — its five episodes, free forever — and any ask for the whole
+   * book or for a later chapter is refused here, in plain words, with
+   * the way to make the book theirs. The Reader link is served only
+   * inside a verdict this gate returns, the same law getsession has
+   * always kept: a member without the book is never served the link. */
+  bookaccess(body, req) {
+    const ctx = requireSession(req);
+    if (!ctx) return { ok: false, error: 'Your session has expired. Please sign in again.' };
+    const { acct } = ctx;
+    const readerUrl = DB.settings.bookReaderUrl || '';
+    if (!readerUrl) return { ok: false, error: 'The book shelf is being set right now. Please come back in a little while.' };
+    const owner = isAdmin(acct) || hasGrant(acct, 'BOOK');
+    const want = String(body.want || 'book');
+    if (want === 'prologue') {
+      const ep = parseInt(body.episode, 10);
+      if (!(ep >= 1 && ep <= 5)) {
+        return { ok: false, error: 'The Prologue has five episodes. Ask for one of those five and it is yours — the Prologue is free, forever.' };
+      }
+      return { ok: true, access: 'prologue', episode: ep, url: readerUrl };
+    }
+    if (want === 'chapter') {
+      const ch = parseInt(body.chapter, 10);
+      if (ch === 0) return { ok: true, access: 'prologue', episode: null, url: readerUrl };
+      if (!owner) {
+        return { ok: false, error: 'That chapter is part of the whole book, and the whole book opens when the book is yours. Book One is $10 — see the price sheet at the Front Door, pay there, and your standing will be applied to this account; then this button opens the whole book for you. The Prologue is free, forever.' };
+      }
+      return { ok: true, access: 'book', url: readerUrl };
+    }
+    // want === 'book' — the whole book.
+    if (!owner) {
+      return { ok: false, error: 'The whole book opens when the book is yours. Book One is $10 — see the price sheet at the Front Door, pay there, and your standing will be applied to this account; then this button opens the whole book for you. Until then, the Prologue is yours free — all five episodes, below.' };
+    }
+    return { ok: true, access: 'book', url: readerUrl };
+  },
+
   resetpassword(body, req) {
     // Door law (Joe, 2026-12-20): the Administrator's door opens by his
     // fingerprint alone, and Scarlet's door by her own key alone. A
@@ -1120,6 +1162,12 @@ const PAGE_FRONT = `<!DOCTYPE html>
 
   <!-- Signed-in home -->
   <div id="home" class="hidden">
+    <div class="panel" id="bookPanel">
+      <h2 style="margin-top:0">The Book — Volume One</h2>
+      <button class="hero" id="btnListenBook">▶ Listen to the Book</button>
+      <div id="bookGate" style="margin-top:12px"></div>
+    </div>
+
     <div class="panel">
       <h2 style="margin-top:0" id="helloLine">Welcome</h2>
       <p id="standingLine" class="small"></p>
@@ -1312,11 +1360,8 @@ function refresh(){
     lib.push('<p><a href="' + esc(s.frontDoorUrl || '#') + '">The Front Door — the whole website</a><br><span class="small">Every room of Drexton Forge starts here.</span></p>');
     lib.push('<p><a href="' + esc(s.musicRoomUrl || '#') + '">The Music Room — the songs</a><br><span class="small">The music of Candomire, plain audio.</span></p>');
     lib.push('<p><a href="' + esc(s.studiosUrl || '#') + '">The Studios of Candomire</a><br><span class="small">Where the Forge makes its work — the rooms and the production board.</span></p>');
-    lib.push('<p><a href="' + esc(s.bookReaderUrl || '#') + '">Hear the Prologue — Free</a><br><span class="small">The Prologue is free for every signed-in member.</span></p>');
-    if (s.hasBook){
-      lib.push('<p><a href="' + esc(s.bookReaderUrl) + '">Read Volume One — the whole book</a><br><span class="small">Your standing at the Forge opens the book.</span></p>');
-      lib.push('<p><a href="' + esc(s.bookReaderUrl) + '">Listen to the Audiobook — Volume One</a><br><span class="small">Listen on the site anytime.</span></p>');
-    } else {
+    lib.push('<p><a href="#bookPanel">Listen to the Book</a><br><span class="small">The gold button at the top of this page is the road to the book: the whole book for members whose standing carries it — the Prologue, free forever, for everyone else.</span></p>');
+    if (!s.hasBook){
       lib.push('<p>The whole book opens with a Book gift code, a Player Lifetime pass, or a purchase — see the price sheet. A coupon from the Forge is entered when an account is created; if you already hold an account, ask the Forge and your standing will be applied for you.</p>');
     }
     if (s.hasPlayer){
@@ -1507,6 +1552,41 @@ function doSignOut(){
 }
 document.getElementById('btnSignOut').addEventListener('click', doSignOut);
 document.getElementById('navSignOut').addEventListener('click', function(e){ e.preventDefault(); doSignOut(); });
+/* The Book Gate (Joe, 2026-12-21 ~17:41): the Listen to the Book button
+ * asks the DOOR, never decides here. The server judges the member's
+ * standing and answers with a verdict: the whole book for a member
+ * whose standing carries it; for everyone else, the refusal's plain
+ * words and the Prologue's five episodes — each episode button asks
+ * the gate again for that episode alone. No Reader link is ever
+ * rendered into this page for a member the gate has not passed. */
+document.getElementById('btnListenBook').addEventListener('click', function(){
+  var box = document.getElementById('bookGate');
+  box.innerHTML = '<p class="small">Asking the door…</p>';
+  call('bookaccess', {want:'book'}).then(function(r){
+    if (r.ok && r.access === 'book' && r.url){
+      box.innerHTML = '<p style="color:var(--gold-pale)">The whole book is open to you.</p>' +
+        '<div class="row"><a class="btnlink" href="' + esc(r.url) + '" target="_blank" rel="noopener">Open the Book — Volume One</a></div>';
+      window.open(r.url, '_blank');
+    } else {
+      var h = '<p>' + esc(r.error || 'The whole book opens when the book is yours.') + '</p>' +
+        '<h3>The Prologue — Free</h3>' +
+        '<p class="small">All five episodes of the Prologue are yours now. Choose one:</p><div class="row">';
+      for (var i = 1; i <= 5; i++){
+        h += '<button class="plain" data-prologue="' + i + '">Episode ' + i + '</button>';
+      }
+      h += '</div>';
+      box.innerHTML = h;
+      box.querySelectorAll('[data-prologue]').forEach(function(b){
+        b.addEventListener('click', function(){
+          call('bookaccess', {want:'prologue', episode: parseInt(b.getAttribute('data-prologue'), 10)}).then(function(pr){
+            if (pr.ok && pr.url){ window.open(pr.url, '_blank'); }
+            else { msg(pr.error || 'The door stumbled. Please try again.', true); }
+          });
+        });
+      });
+    }
+  });
+});
 document.getElementById('btnAck').addEventListener('click', function(){
   withBusy(this, call('signacknowledgment', {signatureName: document.getElementById('ackName').value}).then(function(r){
     msg(r.ok ? 'The acknowledgment is signed and kept with your account.' : r.error, !r.ok);

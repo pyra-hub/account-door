@@ -323,6 +323,39 @@ async function call(action, body, token) {
     r = await call('adminsettings', { bookReaderUrl: 'https://muse.ai/s/book-reader-the-world-of-candomire-xhn6xexf1xvxoxcxuh/NqFsGEQ2w8kyTnQYIqh_3ATDYM7t2ZiEru7J-Z4cOjY' }, scarletToken);
     check('Reader link restored to the current public link', r.ok);
 
+    // The Book Gate (Joe, 2026-12-21 ~17:41): the Listen to the Book
+    // button stands at the very top of the member home page, and the
+    // DOOR judges the member's standing — the whole book for owners,
+    // the Prologue alone for everyone else, and a later chapter asked
+    // for directly is refused at the gate. (Born of two finds the same
+    // day: the home page carried no such button at all, and its Library
+    // "Hear the Prologue — Free" line was wired to the session's
+    // bookReaderUrl with a '#' fallback — a dead link for exactly the
+    // members without the book, whom the Prologue is FOR.)
+    check('book gate: the Listen to the Book button stands at the very top of the member home page',
+      html.includes('id="btnListenBook"') && html.includes('▶ Listen to the Book')
+      && html.indexOf('id="bookPanel"') > -1 && html.indexOf('id="bookPanel"') < html.indexOf('id="helloLine"'),
+      'the book panel stands before the Welcome panel');
+    check('book gate: the button asks the door, and the old dead Prologue link pattern is gone from the page',
+      html.includes("call('bookaccess', {want:'book'})") && !html.includes("s.bookReaderUrl || '#'"),
+      'the gate decides; the page carries no Reader link of its own');
+    r = await call('bookaccess', { want: 'book' }, thirdToken);
+    check('book gate: a member without the book is refused the whole book, in plain words, with no link served', !r.ok && /\$10/.test(r.error) && !r.url, r.error);
+    r = await call('bookaccess', { want: 'chapter', chapter: 7 }, thirdToken);
+    check('book gate: a member without the book is refused a later chapter asked for directly', !r.ok && /whole book/i.test(r.error) && !r.url, r.error);
+    r = await call('bookaccess', { want: 'prologue', episode: 3 }, thirdToken);
+    check('book gate: a member without the book is handed a Prologue episode', r.ok && r.access === 'prologue' && r.episode === 3 && !!r.url, r.error || 'prologue episode served');
+    r = await call('bookaccess', { want: 'prologue', episode: 6 }, thirdToken);
+    check('book gate: there is no sixth Prologue episode to hand out', !r.ok && /five episodes/i.test(r.error), r.error);
+    r = await call('bookaccess', { want: 'chapter', chapter: 0 }, thirdToken);
+    check('book gate: chapter zero is the Prologue, and it is free', r.ok && r.access === 'prologue');
+    r = await call('bookaccess', { want: 'book' }, memberToken);
+    check('book gate: a Book holder is handed the whole book', r.ok && r.access === 'book' && !!r.url, r.error || 'whole book served');
+    r = await call('bookaccess', { want: 'chapter', chapter: 12 }, secondToken);
+    check('book gate: a Player Lifetime holder is handed the whole book (the book rides the lifetime)', r.ok && r.access === 'book' && !!r.url, r.error || 'whole book served');
+    r = await call('bookaccess', { want: 'book' }, 'bogus-token');
+    check('book gate: a bogus session is refused at the gate', !r.ok && !r.url);
+
     // Sign-out writes the ledger duration; the ledger tells the whole story.
     await call('signout', {}, memberToken);
     r = await call('adminledger', {}, scarletToken);
