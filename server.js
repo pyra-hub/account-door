@@ -1422,16 +1422,16 @@ document.getElementById('btnClaimCapture').addEventListener('click', function(){
   call('claimstart', {}).then(function(st){
     if (!st.ok){ done(); msg(st.error, true); return; }
     var pk = Object.assign({}, st.publicKey);
-    pk.challenge = b64d(st.publicKey.challenge);
-    pk.user = Object.assign({}, st.publicKey.user, { id: b64d(st.publicKey.user.id) });
-    pk.excludeCredentials = (st.publicKey.excludeCredentials || []).map(function(c){ return { type: 'public-key', id: b64d(c.id) }; });
+    pk.challenge = b64urlToBuf(st.publicKey.challenge);
+    pk.user = Object.assign({}, st.publicKey.user, { id: b64urlToBuf(st.publicKey.user.id) });
+    pk.excludeCredentials = (st.publicKey.excludeCredentials || []).map(function(c){ return { type: 'public-key', id: b64urlToBuf(c.id) }; });
     navigator.credentials.create({ publicKey: pk }).then(function(cred){
       claimCred = {
         challengeId: st.challengeId,
-        id: cred.id, rawId: b64e(cred.rawId), type: cred.type,
+        id: cred.id, rawId: bufToB64url(cred.rawId), type: cred.type,
         response: {
-          clientDataJSON: b64e(cred.response.clientDataJSON),
-          attestationObject: b64e(cred.response.attestationObject)
+          clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+          attestationObject: bufToB64url(cred.response.attestationObject)
         }
       };
       done();
