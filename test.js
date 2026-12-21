@@ -795,6 +795,26 @@ async function call(action, body, token) {
       check('every base64 helper the page calls is defined in the page', missing.length === 0, missing.join(', ') || called.join(', '));
     }
 
+    // Every page's client script must PARSE as served. (Born 2026-12-21:
+    // rebuild #8's Create page carried one missing backslash in a regex
+    // inside its template literal — the served script had a syntax error,
+    // so the whole block was dead in the browser: empty rights box, Create
+    // button silent, no account made. The API battery never saw it because
+    // it never parsed the pages' scripts. This check stands so a dead page
+    // can never pass the bench again.)
+    {
+      const vm = require('vm');
+      const badPages = [];
+      for (const path of ['/', '/create', '/claim']) {
+        const html = await (await fetch(`${BASE}${path}`)).text();
+        const blocks = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+        for (const code of blocks) {
+          try { new vm.Script(code); } catch (e) { badPages.push(path + ' (' + e.message + ')'); }
+        }
+      }
+      check('every page script parses as served (/, /create, /claim)', badPages.length === 0, badPages.join(' · ') || 'all parse');
+    }
+
     // Final counts in the throwaway database.
     const db = JSON.parse(fs.readFileSync(TEST_DATA, 'utf8'));
     console.log(`\nTest DB counts — accounts ${db.accounts.length} · acknowledgments ${db.acknowledgments.length} · gift_codes ${db.giftCodes.length} · entitlements ${db.entitlements.length} · sessions ${db.sessions.length} · ledger entries ${db.ledger.length} · pending ${db.pendingRecipients.filter((p) => !p.fulfilledCodeId).length} · passkeys ${(db.passkeys || []).length}`);

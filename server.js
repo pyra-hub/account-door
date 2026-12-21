@@ -1634,7 +1634,7 @@ function withBusy(btn, p){
     function(e){ if (btn) btn.disabled = false; throw e; });
 }
 function b64urlToBuf(s){ s=String(s).replace(/-/g,'+').replace(/_/g,'/'); while(s.length%4) s+='='; var bin=atob(s); var b=new Uint8Array(bin.length); for(var i=0;i<bin.length;i++) b[i]=bin.charCodeAt(i); return b.buffer; }
-function bufToB64url(buf){ var b=new Uint8Array(buf); var s=''; for(var i=0;i<b.length;i++) s+=String.fromCharCode(b[i]); return btoa(s).replace(/\\+/g,'-').replace(/\//g,'_').replace(/=+$/,''); }
+function bufToB64url(buf){ var b=new Uint8Array(buf); var s=''; for(var i=0;i<b.length;i++) s+=String.fromCharCode(b[i]); return btoa(s).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,''); }
 // Door law (Joe, 2026-12-20, final form): account creation, like every
 // sign-in, lands on the HOME PAGE — the Front Door — never anywhere else.
 function goHome(){
